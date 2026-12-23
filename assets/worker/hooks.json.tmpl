@@ -1,0 +1,16 @@
+{
+  "rexbots-worker-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./rexbots-guard.sh",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

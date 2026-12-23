@@ -1,0 +1,952 @@
+package agyacp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"rex-bots/internal/harness"
+)
+
+const (
+	// IdleNudgeEnvKey disables agy's 30-minute background task idle nudge loop.
+	IdleNudgeEnvKey   = "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS"
+	IdleNudgeEnvValue = "31536000"
+
+	defaultBinary        = "agy"
+	defaultClientName    = "rex-bots"
+	defaultClientVersion = "0.1.0"
+	defaultCloseTimeout  = 5 * time.Second
+	defaultWaitTimeout   = 3 * time.Second
+	stderrRingLimit      = 32 * 1024
+)
+
+// CommandFactory constructs an *exec.Cmd for launching an ACP subprocess.
+// Used primarily in unit tests to inject a mock stdio ACP server.
+type CommandFactory func(ctx context.Context, binary string, args []string) *exec.Cmd
+
+// AdapterConfig configures AgyAcpAdapter.
+type AdapterConfig struct {
+	Binary         string
+	ClientName     string
+	ClientVersion  string
+	CloseTimeout   time.Duration
+	WaitTimeout    time.Duration
+	CommandFactory CommandFactory
+}
+
+// AgyAcpAdapter implements harness.HarnessAdapter over `agy acp --stdio`.
+type AgyAcpAdapter struct {
+	cfg AdapterConfig
+}
+
+// NewAdapter constructs an AgyAcpAdapter with sane defaults.
+func NewAdapter(cfg AdapterConfig) *AgyAcpAdapter {
+	if cfg.Binary == "" {
+		cfg.Binary = defaultBinary
+	}
+	if cfg.ClientName == "" {
+		cfg.ClientName = defaultClientName
+	}
+	if cfg.ClientVersion == "" {
+		cfg.ClientVersion = defaultClientVersion
+	}
+	if cfg.CloseTimeout <= 0 {
+		cfg.CloseTimeout = defaultCloseTimeout
+	}
+	if cfg.WaitTimeout <= 0 {
+		cfg.WaitTimeout = defaultWaitTimeout
+	}
+	return &AgyAcpAdapter{cfg: cfg}
+}
+
+// Name returns the harness identifier.
+func (a *AgyAcpAdapter) Name() string {
+	return "agy"
+}
+
+// NormalizeModelAndThoughtLevel separates an optional thought-level suffix
+// (such as "-low", "-medium", "-high", "-xhigh") from a model ID so that
+// session/set_config_option receives a clean base model name and a separate
+// thought_level option, per SPIKE_ACP_REPORT.md §2.4.
+func NormalizeModelAndThoughtLevel(model, thoughtLevel string) (string, string) {
+	m := strings.TrimSpace(model)
+	t := strings.TrimSpace(thoughtLevel)
+	suffixes := []string{"xhigh", "high", "medium", "low"}
+	for _, s := range suffixes {
+		tag := "-" + s
+		if strings.HasSuffix(m, tag) && len(m) > len(tag) {
+			m = strings.TrimSuffix(m, tag)
+			if t == "" {
+				t = s
+			}
+			break
+		}
+	}
+	return m, t
+}
+
+func buildProcessArgs(spec harness.SessionSpec) []string {
+	args := []string{"acp", "--stdio", "--process-per-session"}
+	if spec.Sandbox {
+		args = append(args, "--sandbox")
+	}
+	for _, dir := range spec.AdditionalDirectories {
+		if strings.TrimSpace(dir) != "" {
+			args = append(args, "--add-dir", dir)
+		}
+	}
+	return args
+}
+
+func buildProcessEnv(base []string, extra []string) []string {
+	merged := make([]string, 0, len(base)+len(extra)+1)
+	idx := make(map[string]int, len(base)+len(extra)+1)
+
+	put := func(kv string) {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			return
+		}
+		if pos, exists := idx[k]; exists {
+			merged[pos] = kv
+			return
+		}
+		idx[k] = len(merged)
+		merged = append(merged, kv)
+	}
+
+	for _, kv := range base {
+		put(kv)
+	}
+	// Always force idle nudge suppression unless explicitly overridden by spec.Env.
+	put(IdleNudgeEnvKey + "=" + IdleNudgeEnvValue)
+	for _, kv := range extra {
+		put(kv)
+	}
+	return merged
+}
+
+// StartSession launches `agy acp --stdio --process-per-session`, executes the
+// initialize -> session/new|resume -> set_mode -> set_config_option handshake,
+// and returns a live SessionHandle.
+func (a *AgyAcpAdapter) StartSession(
+	ctx context.Context,
+	spec harness.SessionSpec,
+	onPerm harness.PermissionHandler,
+	onUpdate harness.UpdateHandler,
+) (harness.SessionHandle, error) {
+	if strings.TrimSpace(spec.CWD) == "" {
+		return nil, fmt.Errorf("%w: CWD is required", harness.ErrInvalidSpec)
+	}
+
+	args := buildProcessArgs(spec)
+	var cmd *exec.Cmd
+	if a.cfg.CommandFactory != nil {
+		cmd = a.cfg.CommandFactory(context.Background(), a.cfg.Binary, args)
+	} else {
+		cmd = exec.Command(a.cfg.Binary, args...)
+	}
+	cmd.Dir = spec.CWD
+	cmd.Env = buildProcessEnv(os.Environ(), spec.Env)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("agyacp: stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("agyacp: stdout pipe: %w", err)
+	}
+	stderrBuf := newRingBuffer(stderrRingLimit)
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, fmt.Errorf("agyacp: start %q: %w", a.cfg.Binary, err)
+	}
+
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	s := &agySession{
+		adapter:       a,
+		cmd:           cmd,
+		stdin:         stdin,
+		stderr:        stderrBuf,
+		onPerm:        onPerm,
+		onUpdate:      onUpdate,
+		sessionCtx:    sessionCtx,
+		sessionCancel: sessionCancel,
+		waitDone:      make(chan struct{}),
+		updates:       newUpdateQueue(onUpdate),
+	}
+
+	go func() {
+		defer close(s.waitDone)
+		s.waitErr = cmd.Wait()
+	}()
+
+	s.rpc = newRPCConn(stdout, stdin, s.handleServerRequest, s.handleNotification)
+
+	if err := s.handshake(ctx, spec); err != nil {
+		_ = s.Close(context.Background())
+		return nil, s.annotateErr(err)
+	}
+
+	return s, nil
+}
+
+type agySession struct {
+	adapter       *AgyAcpAdapter
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	stderr        *ringBuffer
+	rpc           *rpcConn
+	onPerm        harness.PermissionHandler
+	onUpdate      harness.UpdateHandler
+	sessionCtx    context.Context
+	sessionCancel context.CancelFunc
+	updates       *updateQueue
+
+	sessionID string
+	agentCaps json.RawMessage
+
+	promptMu    sync.Mutex
+	prompting   bool
+	turnTextMu  sync.Mutex
+	turnTextBuf strings.Builder
+
+	permWG sync.WaitGroup
+
+	closeOnce sync.Once
+	closedMu  sync.RWMutex
+	closed    bool
+
+	waitDone chan struct{}
+	waitErr  error
+}
+
+type initializeParams struct {
+	ProtocolVersion    int            `json:"protocolVersion"`
+	ClientCapabilities map[string]any `json:"clientCapabilities"`
+	ClientInfo         struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	} `json:"clientInfo"`
+}
+
+type initializeResult struct {
+	ProtocolVersion   int             `json:"protocolVersion"`
+	AgentCapabilities json.RawMessage `json:"agentCapabilities"`
+}
+
+type antigravitySystemPromptMeta struct {
+	Append string `json:"append,omitempty"`
+}
+
+type antigravityMeta struct {
+	SystemPrompt *antigravitySystemPromptMeta `json:"systemPrompt,omitempty"`
+}
+
+type sessionMeta struct {
+	Antigravity *antigravityMeta `json:"antigravity,omitempty"`
+}
+
+type sessionNewParams struct {
+	CWD                   string                  `json:"cwd"`
+	MCPServers            []harness.MCPServerSpec `json:"mcpServers"`
+	AdditionalDirectories []string                `json:"additionalDirectories,omitempty"`
+	Meta                  *sessionMeta            `json:"_meta,omitempty"`
+}
+
+type sessionResumeParams struct {
+	SessionID             string                  `json:"sessionId"`
+	CWD                   string                  `json:"cwd"`
+	MCPServers            []harness.MCPServerSpec `json:"mcpServers"`
+	AdditionalDirectories []string                `json:"additionalDirectories,omitempty"`
+	Meta                  *sessionMeta            `json:"_meta,omitempty"`
+}
+
+type sessionStartResult struct {
+	SessionID string `json:"sessionId"`
+}
+
+type setModeParams struct {
+	SessionID string `json:"sessionId"`
+	ModeID    string `json:"modeId"`
+}
+
+type setConfigOptionParams struct {
+	SessionID string `json:"sessionId"`
+	ConfigID  string `json:"configId"`
+	Value     string `json:"value"`
+}
+
+type promptContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type sessionPromptParams struct {
+	SessionID string               `json:"sessionId"`
+	Prompt    []promptContentBlock `json:"prompt"`
+}
+
+type sessionIDParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+func (s *agySession) handshake(ctx context.Context, spec harness.SessionSpec) error {
+	// 1. initialize
+	var initReq initializeParams
+	initReq.ProtocolVersion = 1
+	initReq.ClientCapabilities = map[string]any{}
+	initReq.ClientInfo.Name = s.adapter.cfg.ClientName
+	initReq.ClientInfo.Version = s.adapter.cfg.ClientVersion
+
+	var initRes initializeResult
+	if err := s.rpc.Call(ctx, "initialize", initReq, &initRes); err != nil {
+		return fmt.Errorf("agyacp: initialize: %w", err)
+	}
+	s.agentCaps = cloneRaw(initRes.AgentCapabilities)
+
+	// 2. session/new or session/resume
+	mcpServers := spec.MCPServers
+	if mcpServers == nil {
+		mcpServers = []harness.MCPServerSpec{}
+	}
+	var meta *sessionMeta
+	if spec.SystemAppend != "" {
+		meta = &sessionMeta{
+			Antigravity: &antigravityMeta{
+				SystemPrompt: &antigravitySystemPromptMeta{
+					Append: spec.SystemAppend,
+				},
+			},
+		}
+	}
+
+	var startRes sessionStartResult
+	if spec.ResumeSessionID != "" {
+		req := sessionResumeParams{
+			SessionID:             spec.ResumeSessionID,
+			CWD:                   spec.CWD,
+			MCPServers:            mcpServers,
+			AdditionalDirectories: spec.AdditionalDirectories,
+			Meta:                  meta,
+		}
+		if err := s.rpc.Call(ctx, "session/resume", req, &startRes); err != nil {
+			return fmt.Errorf("agyacp: session/resume: %w", err)
+		}
+		if startRes.SessionID != "" {
+			s.sessionID = startRes.SessionID
+		} else {
+			s.sessionID = spec.ResumeSessionID
+		}
+	} else {
+		req := sessionNewParams{
+			CWD:                   spec.CWD,
+			MCPServers:            mcpServers,
+			AdditionalDirectories: spec.AdditionalDirectories,
+			Meta:                  meta,
+		}
+		if err := s.rpc.Call(ctx, "session/new", req, &startRes); err != nil {
+			return fmt.Errorf("agyacp: session/new: %w", err)
+		}
+		if startRes.SessionID == "" {
+			return errors.New("agyacp: session/new returned empty sessionId")
+		}
+		s.sessionID = startRes.SessionID
+	}
+
+	// 3. session/set_mode (if requested)
+	if mode := strings.TrimSpace(spec.Mode); mode != "" {
+		if err := s.rpc.Call(ctx, "session/set_mode", setModeParams{
+			SessionID: s.sessionID,
+			ModeID:    mode,
+		}, nil); err != nil {
+			return fmt.Errorf("agyacp: session/set_mode(%s): %w", mode, err)
+		}
+	}
+
+	// 4. session/set_config_option for model and thought_level separately.
+	model, thoughtLevel := NormalizeModelAndThoughtLevel(spec.Model, spec.ThoughtLevel)
+	if model != "" {
+		if err := s.rpc.Call(ctx, "session/set_config_option", setConfigOptionParams{
+			SessionID: s.sessionID,
+			ConfigID:  "model",
+			Value:     model,
+		}, nil); err != nil {
+			return fmt.Errorf("agyacp: session/set_config_option(model=%s): %w", model, err)
+		}
+	}
+	if thoughtLevel != "" {
+		if err := s.rpc.Call(ctx, "session/set_config_option", setConfigOptionParams{
+			SessionID: s.sessionID,
+			ConfigID:  "thought_level",
+			Value:     thoughtLevel,
+		}, nil); err != nil {
+			return fmt.Errorf("agyacp: session/set_config_option(thought_level=%s): %w", thoughtLevel, err)
+		}
+	}
+
+	return nil
+}
+
+func (s *agySession) SessionID() string {
+	return s.sessionID
+}
+
+func (s *agySession) isClosed() bool {
+	s.closedMu.RLock()
+	defer s.closedMu.RUnlock()
+	return s.closed
+}
+
+func (s *agySession) Prompt(ctx context.Context, text string) (harness.TurnResult, error) {
+	if s.isClosed() {
+		return harness.TurnResult{}, harness.ErrSessionClosed
+	}
+
+	s.promptMu.Lock()
+	if s.prompting {
+		s.promptMu.Unlock()
+		return harness.TurnResult{}, harness.ErrPromptInProgress
+	}
+	s.prompting = true
+	s.promptMu.Unlock()
+
+	defer func() {
+		s.promptMu.Lock()
+		s.prompting = false
+		s.promptMu.Unlock()
+	}()
+
+	s.turnTextMu.Lock()
+	s.turnTextBuf.Reset()
+	s.turnTextMu.Unlock()
+
+	req := sessionPromptParams{
+		SessionID: s.sessionID,
+		Prompt: []promptContentBlock{
+			{Type: "text", Text: text},
+		},
+	}
+
+	var rawRes json.RawMessage
+	callErr := s.rpc.Call(ctx, "session/prompt", req, &rawRes)
+	if callErr != nil {
+		if ctx.Err() != nil && !s.isClosed() {
+			// Best-effort cancellation notification when caller context cancels mid-turn.
+			_ = s.Cancel(context.Background())
+		}
+		return harness.TurnResult{}, s.annotateErr(fmt.Errorf("agyacp: session/prompt: %w", callErr))
+	}
+
+	// Ensure all session/update notifications queued before prompt completion have been delivered.
+	s.updates.Flush(ctx, s.sessionCtx)
+
+	res, err := parseTurnResult(s.sessionID, rawRes)
+	if err != nil {
+		return harness.TurnResult{}, err
+	}
+
+	s.turnTextMu.Lock()
+	res.OutputText = s.turnTextBuf.String()
+	s.turnTextMu.Unlock()
+
+	return res, nil
+}
+
+func parseTurnResult(sessionID string, raw json.RawMessage) (harness.TurnResult, error) {
+	var wire struct {
+		StopReason string         `json:"stopReason"`
+		Usage      *harness.Usage `json:"usage"`
+		Meta       *struct {
+			Antigravity *struct {
+				TurnUsage *harness.Usage `json:"turnUsage"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			return harness.TurnResult{}, fmt.Errorf("agyacp: decode session/prompt result: %w", err)
+		}
+	}
+
+	var usage harness.Usage
+	if wire.Usage != nil {
+		usage = *wire.Usage
+	} else if wire.Meta != nil && wire.Meta.Antigravity != nil && wire.Meta.Antigravity.TurnUsage != nil {
+		usage = *wire.Meta.Antigravity.TurnUsage
+	}
+
+	return harness.TurnResult{
+		SessionID:  sessionID,
+		StopReason: wire.StopReason,
+		Usage:      usage,
+		Raw:        cloneRaw(raw),
+	}, nil
+}
+
+func (s *agySession) Cancel(ctx context.Context) error {
+	if s.isClosed() {
+		return harness.ErrSessionClosed
+	}
+	if s.sessionID == "" {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	return s.rpc.Notify("session/cancel", sessionIDParams{SessionID: s.sessionID})
+}
+
+func (s *agySession) Close(ctx context.Context) error {
+	var closeErr error
+	s.closeOnce.Do(func() {
+		s.closedMu.Lock()
+		s.closed = true
+		s.closedMu.Unlock()
+
+		// Step 1: Cancel any pending permission handlers first so they reply
+		// {"outcome":{"outcome":"cancelled"}} immediately instead of stalling session/close
+		// (for example when a user triggers Step-in while a worker awaits approval).
+		s.sessionCancel()
+		permDone := make(chan struct{})
+		go func() {
+			s.permWG.Wait()
+			close(permDone)
+		}()
+		select {
+		case <-permDone:
+		case <-time.After(500 * time.Millisecond):
+		}
+
+		// Step 2: Ask agy acp to explicitly release the session (safe for Step-in).
+		if s.sessionID != "" && s.rpc != nil {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			cctx, cancel := context.WithTimeout(ctx, s.adapter.cfg.CloseTimeout)
+			if err := s.rpc.Call(cctx, "session/close", sessionIDParams{SessionID: s.sessionID}, nil); err != nil {
+				// Do not fail cleanup if subprocess already exited.
+				if !errors.Is(err, io.EOF) {
+					closeErr = fmt.Errorf("agyacp: session/close: %w", err)
+				}
+			}
+			cancel()
+		}
+
+		// Step 3: Close stdin to signal EOF to subprocess, wait briefly, then kill if stuck.
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+		select {
+		case <-s.waitDone:
+		case <-time.After(s.adapter.cfg.WaitTimeout):
+			if s.cmd != nil && s.cmd.Process != nil {
+				_ = s.cmd.Process.Kill()
+			}
+			<-s.waitDone
+		}
+
+		// Step 4: Drain reader, permission goroutines, and update dispatcher.
+		if s.rpc != nil {
+			s.rpc.waitReadDone()
+		}
+		<-permDone
+		if s.updates != nil {
+			s.updates.Close()
+		}
+	})
+	return closeErr
+}
+
+func (s *agySession) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
+	switch method {
+	case "session/request_permission":
+		s.permWG.Add(1)
+		go func() {
+			defer s.permWG.Done()
+			s.handlePermissionRequest(rawID, params)
+		}()
+	default:
+		_ = s.rpc.Respond(rawID, nil, &RPCError{
+			Code:    -32601,
+			Message: "unsupported host request: " + method,
+		})
+	}
+}
+
+type permissionResponse struct {
+	Outcome permissionOutcome `json:"outcome"`
+}
+
+type permissionOutcome struct {
+	Outcome  string `json:"outcome"`
+	OptionID string `json:"optionId,omitempty"`
+}
+
+func (s *agySession) handlePermissionRequest(rawID json.RawMessage, params json.RawMessage) {
+	req, err := parsePermissionRequest(rawID, s.sessionID, params)
+	if err != nil {
+		_ = s.rpc.Respond(rawID, permissionResponse{
+			Outcome: permissionOutcome{Outcome: "cancelled"},
+		}, nil)
+		return
+	}
+
+	if s.onPerm == nil {
+		// Fail closed when no permission handler is registered.
+		_ = s.rpc.Respond(rawID, permissionResponse{
+			Outcome: permissionOutcome{Outcome: "cancelled"},
+		}, nil)
+		return
+	}
+
+	optionID, permErr := s.onPerm(s.sessionCtx, req)
+	if permErr != nil || strings.TrimSpace(optionID) == "" {
+		_ = s.rpc.Respond(rawID, permissionResponse{
+			Outcome: permissionOutcome{Outcome: "cancelled"},
+		}, nil)
+		return
+	}
+
+	_ = s.rpc.Respond(rawID, permissionResponse{
+		Outcome: permissionOutcome{
+			Outcome:  "selected",
+			OptionID: optionID,
+		},
+	}, nil)
+}
+
+func parsePermissionRequest(rawID json.RawMessage, defaultSessionID string, params json.RawMessage) (harness.PermissionRequest, error) {
+	var wire struct {
+		SessionID string                     `json:"sessionId"`
+		ToolCall  json.RawMessage            `json:"toolCall"`
+		Options   []harness.PermissionOption `json:"options"`
+		Meta      *struct {
+			Antigravity *struct {
+				AutoReview json.RawMessage `json:"autoReview"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(params, &wire); err != nil {
+		return harness.PermissionRequest{}, err
+	}
+
+	tc, tcAutoReview := parseToolCall(wire.ToolCall)
+
+	autoReview := cloneRaw(tcAutoReview)
+	if wire.Meta != nil && wire.Meta.Antigravity != nil && len(bytes.TrimSpace(wire.Meta.Antigravity.AutoReview)) > 0 {
+		autoReview = cloneRaw(wire.Meta.Antigravity.AutoReview)
+	}
+
+	sid := wire.SessionID
+	if sid == "" {
+		sid = defaultSessionID
+	}
+
+	return harness.PermissionRequest{
+		RPCRequestID: cloneRaw(rawID),
+		SessionID:    sid,
+		ToolCall:     tc,
+		Options:      wire.Options,
+		AutoReview:   autoReview,
+		RawParams:    cloneRaw(params),
+	}, nil
+}
+
+func parseToolCall(raw json.RawMessage) (harness.ToolCallInfo, json.RawMessage) {
+	var wire struct {
+		ToolCallID string          `json:"toolCallId"`
+		Name       string          `json:"name"`
+		Title      string          `json:"title"`
+		Kind       string          `json:"kind"`
+		Status     string          `json:"status"`
+		Args       json.RawMessage `json:"args"`
+		RawInput   json.RawMessage `json:"rawInput"`
+		Meta       *struct {
+			Antigravity *struct {
+				AutoReview json.RawMessage `json:"autoReview"`
+			} `json:"antigravity"`
+		} `json:"_meta"`
+	}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &wire)
+	}
+
+	var autoReview json.RawMessage
+	if wire.Meta != nil && wire.Meta.Antigravity != nil {
+		autoReview = cloneRaw(wire.Meta.Antigravity.AutoReview)
+	}
+
+	return harness.ToolCallInfo{
+		ToolCallID: wire.ToolCallID,
+		Name:       wire.Name,
+		Title:      wire.Title,
+		Kind:       wire.Kind,
+		Status:     wire.Status,
+		Args:       cloneRaw(wire.Args),
+		RawInput:   cloneRaw(wire.RawInput),
+		Raw:        cloneRaw(raw),
+	}, autoReview
+}
+
+func (s *agySession) handleNotification(method string, params json.RawMessage) {
+	if method != "session/update" {
+		return
+	}
+	ev, ok := parseSessionUpdate(s.sessionID, params)
+	if !ok {
+		return
+	}
+	if ev.Type == "agent_message_chunk" && ev.Text != "" {
+		s.turnTextMu.Lock()
+		s.turnTextBuf.WriteString(ev.Text)
+		s.turnTextMu.Unlock()
+	}
+	s.updates.Push(ev)
+}
+
+func parseSessionUpdate(defaultSessionID string, params json.RawMessage) (harness.SessionUpdate, bool) {
+	var wire struct {
+		SessionID string          `json:"sessionId"`
+		Update    json.RawMessage `json:"update"`
+	}
+	if err := json.Unmarshal(params, &wire); err != nil {
+		return harness.SessionUpdate{}, false
+	}
+
+	var head struct {
+		SessionUpdate string          `json:"sessionUpdate"`
+		Content       json.RawMessage `json:"content"`
+		Text          string          `json:"text"`
+		Usage         *harness.Usage  `json:"usage"`
+	}
+	if len(wire.Update) > 0 {
+		_ = json.Unmarshal(wire.Update, &head)
+	}
+
+	sid := wire.SessionID
+	if sid == "" {
+		sid = defaultSessionID
+	}
+
+	ev := harness.SessionUpdate{
+		SessionID: sid,
+		Type:      head.SessionUpdate,
+		Raw:       cloneRaw(wire.Update),
+	}
+	if len(ev.Raw) == 0 {
+		ev.Raw = cloneRaw(params)
+	}
+
+	switch head.SessionUpdate {
+	case "agent_message_chunk":
+		ev.Text = extractContentText(head.Content)
+		if ev.Text == "" {
+			ev.Text = head.Text
+		}
+	case "tool_call", "tool_call_update":
+		tc, _ := parseToolCall(wire.Update)
+		ev.ToolCall = &tc
+	case "usage_update":
+		if head.Usage != nil {
+			u := *head.Usage
+			ev.Usage = &u
+		} else {
+			var direct harness.Usage
+			if err := json.Unmarshal(wire.Update, &direct); err == nil {
+				if direct.TotalTokens > 0 || direct.InputTokens > 0 || direct.OutputTokens > 0 {
+					ev.Usage = &direct
+				}
+			}
+		}
+	}
+
+	return ev, true
+}
+
+func extractContentText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	switch trimmed[0] {
+	case '{':
+		var block struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(trimmed, &block); err == nil {
+			return block.Text
+		}
+	case '[':
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(trimmed, &blocks); err == nil {
+			var sb strings.Builder
+			for _, b := range blocks {
+				if b.Text != "" {
+					sb.WriteString(b.Text)
+				}
+			}
+			return sb.String()
+		}
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return s
+		}
+	}
+	return ""
+}
+
+func (s *agySession) annotateErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	stderr := strings.TrimSpace(s.stderr.String())
+	if stderr == "" {
+		return err
+	}
+	return fmt.Errorf("%w (stderr: %s)", err, stderr)
+}
+
+// updateQueue delivers SessionUpdate notifications in strict FIFO order on a
+// dedicated goroutine so slow callbacks never stall the JSON-RPC read loop.
+type updateQueue struct {
+	handler harness.UpdateHandler
+	mu      sync.Mutex
+	cond    *sync.Cond
+	items   []updateItem
+	closed  bool
+	done    chan struct{}
+}
+
+type updateItem struct {
+	ev      harness.SessionUpdate
+	barrier chan struct{}
+}
+
+func newUpdateQueue(handler harness.UpdateHandler) *updateQueue {
+	q := &updateQueue{
+		handler: handler,
+		done:    make(chan struct{}),
+	}
+	q.cond = sync.NewCond(&q.mu)
+	go q.loop()
+	return q
+}
+
+func (q *updateQueue) Push(ev harness.SessionUpdate) {
+	if q.handler == nil {
+		return
+	}
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.items = append(q.items, updateItem{ev: ev})
+	q.cond.Signal()
+	q.mu.Unlock()
+}
+
+func (q *updateQueue) Flush(ctx context.Context, sessionCtx context.Context) {
+	if q.handler == nil {
+		return
+	}
+	barrier := make(chan struct{})
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.items = append(q.items, updateItem{barrier: barrier})
+	q.cond.Signal()
+	q.mu.Unlock()
+
+	select {
+	case <-barrier:
+	case <-q.done:
+	case <-ctx.Done():
+	case <-sessionCtx.Done():
+	}
+}
+
+func (q *updateQueue) Close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		q.cond.Broadcast()
+	}
+	q.mu.Unlock()
+	<-q.done
+}
+
+func (q *updateQueue) loop() {
+	defer close(q.done)
+	for {
+		q.mu.Lock()
+		for len(q.items) == 0 && !q.closed {
+			q.cond.Wait()
+		}
+		if len(q.items) == 0 && q.closed {
+			q.mu.Unlock()
+			return
+		}
+		item := q.items[0]
+		q.items = q.items[1:]
+		q.mu.Unlock()
+
+		if item.barrier != nil {
+			close(item.barrier)
+			continue
+		}
+		if q.handler != nil {
+			q.handler(item.ev)
+		}
+	}
+}
+
+// ringBuffer keeps the trailing N bytes of subprocess stderr for diagnostics.
+type ringBuffer struct {
+	mu    sync.Mutex
+	limit int
+	buf   []byte
+}
+
+func newRingBuffer(limit int) *ringBuffer {
+	return &ringBuffer{limit: limit}
+}
+
+func (r *ringBuffer) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf = append(r.buf, p...)
+	if len(r.buf) > r.limit {
+		r.buf = append([]byte(nil), r.buf[len(r.buf)-r.limit:]...)
+	}
+	return len(p), nil
+}
+
+func (r *ringBuffer) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return string(r.buf)
+}

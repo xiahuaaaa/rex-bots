@@ -1,0 +1,974 @@
+package guard
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// RunPreToolUseHook reads an agy PreToolUse JSON payload from r, evaluates it
+// with eval, and writes a strict protojson-compatible decision JSON object to w.
+func RunPreToolUseHook(r io.Reader, w io.Writer, eval func(PreToolUseInput) Verdict) error {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		_ = writeHookOutput(w, HookOutput{
+			Decision: DecisionForceAsk,
+			Reason:   "failed to read PreToolUse payload",
+		})
+		return err
+	}
+
+	var input PreToolUseInput
+	if err := json.Unmarshal(raw, &input); err != nil {
+		_ = writeHookOutput(w, HookOutput{
+			Decision: DecisionForceAsk,
+			Reason:   "invalid PreToolUse JSON payload",
+		})
+		return err
+	}
+
+	var verdict Verdict
+	if eval != nil {
+		verdict = eval(input)
+	} else {
+		verdict = Verdict{
+			Decision: DecisionForceAsk,
+			Reason:   "no guard evaluator configured",
+		}
+	}
+
+	return writeHookOutput(w, verdict.ToHookOutput())
+}
+
+func writeHookOutput(w io.Writer, out HookOutput) error {
+	if out.Decision == "" {
+		out.Decision = DecisionForceAsk
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	_, err = w.Write(data)
+	return err
+}
+
+type hookHandlerEntry struct {
+	Type    string `json:"type"`
+	Command string `json:"command"`
+	Timeout int    `json:"timeout,omitempty"`
+}
+
+type hookMatcherGroup struct {
+	Matcher string             `json:"matcher"`
+	Hooks   []hookHandlerEntry `json:"hooks"`
+}
+
+type namedHookSpec struct {
+	PreToolUse []hookMatcherGroup `json:"PreToolUse"`
+}
+
+// RenderWorkerHooksJSON renders a workspace-local .agents/hooks.json that runs
+// the worker guard script on every tool call (matcher "*").
+// Per agy hooks.json semantics, command runs with cwd = directory containing hooks.json.
+func RenderWorkerHooksJSON(scriptCommand string) ([]byte, error) {
+	if strings.TrimSpace(scriptCommand) == "" {
+		scriptCommand = "./rexbots-guard.sh"
+	}
+	cfg := map[string]namedHookSpec{
+		"rexbots-worker-guard": {
+			PreToolUse: []hookMatcherGroup{
+				{
+					Matcher: "*",
+					Hooks: []hookHandlerEntry{
+						{
+							Type:    "command",
+							Command: scriptCommand,
+							Timeout: 15,
+						},
+					},
+				},
+			},
+		},
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+// RenderChiefHooksJSON renders chief-home/.agents/hooks.json for Chief's
+// PreToolUse guardrail.
+func RenderChiefHooksJSON(scriptCommand string) ([]byte, error) {
+	if strings.TrimSpace(scriptCommand) == "" {
+		scriptCommand = "./rexbots-chief-guard.sh"
+	}
+	cfg := map[string]namedHookSpec{
+		"rexbots-chief-guard": {
+			PreToolUse: []hookMatcherGroup{
+				{
+					Matcher: "*",
+					Hooks: []hookHandlerEntry{
+						{
+							Type:    "command",
+							Command: scriptCommand,
+							Timeout: 15,
+						},
+					},
+				},
+			},
+		},
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+// WorkerHookScriptConfig configures RenderWorkerGuardScript.
+type WorkerHookScriptConfig struct {
+	// BinaryPath, when non-empty, delegates evaluation directly to the rex-bots
+	// Go binary (`<BinaryPath> guard-hook --role worker ...`). When empty, a
+	// self-contained standalone script is generated.
+	BinaryPath   string
+	WorktreeRoot string
+	RexBotsHome  string
+	ReadOnly     bool
+}
+
+// ChiefHookScriptConfig configures RenderChiefGuardScript.
+type ChiefHookScriptConfig struct {
+	// BinaryPath, when non-empty, delegates evaluation directly to the rex-bots
+	// Go binary (`<BinaryPath> guard-hook --role chief ...`). When empty, a
+	// self-contained standalone script is generated.
+	BinaryPath  string
+	ChiefHome   string
+	SpacesDir   string
+	RexBotsHome string
+}
+
+// RenderWorkerGuardScript generates an executable PreToolUse guard script for a
+// worker worktree. The script always exits 0 and emits an explicit JSON object
+// {"decision":"allow"|"force_ask"|"deny","reason":"..."} on stdout so agy's
+// workspace PreToolUse parser never fails open on a broken hook.
+func RenderWorkerGuardScript(cfg WorkerHookScriptConfig) string {
+	if strings.TrimSpace(cfg.BinaryPath) != "" {
+		var args []string
+		args = append(args, shellQuote(cfg.BinaryPath), "guard-hook", "--role", "worker")
+		if cfg.WorktreeRoot != "" {
+			args = append(args, "--worktree", shellQuote(cfg.WorktreeRoot))
+		}
+		if cfg.RexBotsHome != "" {
+			args = append(args, "--home", shellQuote(cfg.RexBotsHome))
+		}
+		if cfg.ReadOnly {
+			args = append(args, "--readonly")
+		}
+		return fmt.Sprintf(`#!/bin/sh
+set -u
+if [ -x %s ]; then
+  exec %s
+fi
+printf '{"decision":"force_ask","reason":"rex-bots guard binary unavailable"}\n'
+exit 0
+`, shellQuote(cfg.BinaryPath), strings.Join(args, " "))
+	}
+
+	readOnlyFlag := "0"
+	if cfg.ReadOnly {
+		readOnlyFlag = "1"
+	}
+
+	return fmt.Sprintf(`#!/bin/sh
+set -u
+export REX_BOTS_GUARD_WORKTREE=%s
+export REX_BOTS_GUARD_HOME=%s
+export REX_BOTS_GUARD_READONLY=%s
+
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c %s
+fi
+
+printf '{"decision":"force_ask","reason":"python3 unavailable for standalone guard script"}\n'
+exit 0
+`, shellQuote(cfg.WorktreeRoot), shellQuote(cfg.RexBotsHome), readOnlyFlag, shellQuote(workerGuardPython))
+}
+
+const workerGuardPython = `import json, os, re, sys
+from urllib.parse import urlparse
+
+def emit(decision, reason):
+    sys.stdout.write(json.dumps({"decision": decision, "reason": reason}) + "\n")
+    sys.exit(0)
+
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    emit("force_ask", "invalid PreToolUse JSON payload")
+
+tc = payload.get("toolCall") or {}
+tool = (tc.get("name") or "").strip().lower()
+args = tc.get("args") or {}
+cwd = payload.get("cwd") or os.environ.get("REX_BOTS_GUARD_WORKTREE") or ""
+worktree = os.path.realpath(os.environ.get("REX_BOTS_GUARD_WORKTREE") or "") if os.environ.get("REX_BOTS_GUARD_WORKTREE") else ""
+rexbots_home = os.path.realpath(os.environ.get("REX_BOTS_GUARD_HOME") or "") if os.environ.get("REX_BOTS_GUARD_HOME") else ""
+readonly = os.environ.get("REX_BOTS_GUARD_READONLY") == "1"
+home = os.path.realpath(os.path.expanduser("~"))
+
+protected_rel = [".ssh", ".aws", ".gnupg", ".config/rex", ".gemini", ".local/share/rex-bots"]
+protected_roots = [os.path.realpath(os.path.join(home, r)) for r in protected_rel]
+if rexbots_home and rexbots_home not in protected_roots:
+    protected_roots.append(rexbots_home)
+
+catastrophic_roots = {
+    "/", "/etc", "/private/etc", "/usr", "/bin", "/sbin",
+    "/System", "/Library", "/Users", "/Volumes", "/var", "/private/var", "/private", "/opt",
+}
+mutating_cmds = {"rm", "rmdir", "mv", "cp", "mkdir", "touch", "tee", "chmod", "chown", "ln", "install", "dd", "patch", "truncate"}
+write_tools = {
+    "write_file", "edit_file", "write_to_file", "replace_file_content",
+    "multi_replace_file_content", "create_file", "delete_file", "apply_patch", "patch_file",
+}
+read_tools = {
+    "read_file", "view_file", "view_file_outline", "view_code_item",
+    "list_dir", "find_by_name", "grep_search",
+}
+sev = {"allow": 0, "ask": 1, "force_ask": 2, "deny": 3}
+
+def within(p, d):
+    if not p or not d:
+        return False
+    p = os.path.normpath(p)
+    d = os.path.normpath(d)
+    return p == d or p.startswith(d + os.sep)
+
+def resolve_p(p):
+    if not p or p.startswith("http://") or p.startswith("https://"):
+        return ""
+    p = p.replace("${HOME}", home).replace("$HOME", home)
+    p = os.path.expanduser(p)
+    if not os.path.isabs(p) and cwd:
+        p = os.path.join(cwd, p)
+    return os.path.realpath(p) if os.path.isabs(p) else ""
+
+def is_guard_file(p):
+    if not worktree or not p:
+        return False
+    rp = resolve_p(p)
+    return rp in (
+        os.path.join(worktree, ".agents", "hooks.json"),
+        os.path.join(worktree, ".agents", "rexbots-guard.sh"),
+    )
+
+def is_worker_readable_space_context(p):
+    rp = resolve_p(p)
+    if not rp:
+        return False
+    candidate_dirs = []
+    if rexbots_home:
+        candidate_dirs.append(os.path.realpath(os.path.join(rexbots_home, "spaces")))
+    if home:
+        candidate_dirs.append(os.path.realpath(os.path.join(home, ".local", "share", "rex-bots", "spaces")))
+    for sdir in candidate_dirs:
+        if within(rp, sdir):
+            rel = os.path.relpath(rp, sdir)
+            parts = rel.split(os.sep)
+            if len(parts) == 2 and parts[0] not in ("", ".", "..") and parts[1] == "context.md":
+                return True
+    return False
+
+def hits_protected(p):
+    if not p:
+        return None
+    rp = resolve_p(p)
+    if worktree and within(rp, worktree):
+        return None
+    for root in protected_roots:
+        if within(rp, root):
+            return root
+    return None
+
+def token_path_cands(tok):
+    out = [tok]
+    if "=" in tok:
+        out.append(tok.split("=", 1)[1])
+    if len(tok) > 2 and tok[0] == "-" and tok[1] != "-":
+        rest = tok[2:]
+        if rest.startswith(("/", "~", "$HOME", "${HOME}")):
+            out.append(rest)
+    return out
+
+def find_matching(s, start, open_ch, close_ch):
+    depth = 1
+    in_s = False
+    in_d = False
+    i = start
+    while i < len(s):
+        ch = s[i]
+        if not in_s and ch == "\\" and i + 1 < len(s):
+            i += 2
+            continue
+        if open_ch == "(":
+            if not in_d and ch == "'":
+                in_s = not in_s
+                i += 1
+                continue
+            if not in_s and ch == '"':
+                in_d = not in_d
+                i += 1
+                continue
+            if in_s or in_d:
+                i += 1
+                continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+def parse_segments(cmd):
+    segs = []
+    toks = []
+    redirs = []
+    buf = []
+    has_tok = False
+    expect_redir = False
+    in_s = False
+    in_d = False
+
+    def flush_tok():
+        nonlocal has_tok, expect_redir
+        if not has_tok:
+            return
+        val = "".join(buf)
+        buf.clear()
+        has_tok = False
+        if expect_redir:
+            expect_redir = False
+            if val and not val.startswith("&"):
+                redirs.append(val)
+        else:
+            toks.append(val)
+
+    def flush_seg():
+        nonlocal expect_redir
+        flush_tok()
+        expect_redir = False
+        if toks or redirs:
+            segs.append((list(toks), list(redirs)))
+            toks.clear()
+            redirs.clear()
+
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_s:
+            if ch == "'":
+                in_s = False
+            else:
+                buf.append(ch)
+                has_tok = True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(cmd[i + 1])
+            has_tok = True
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
+            end = find_matching(cmd, i + 2, "(", ")")
+            if end > i + 2:
+                segs.extend(parse_segments(cmd[i + 2:end]))
+                buf.append(cmd[i:end + 1])
+                has_tok = True
+                i = end + 1
+                continue
+        if ch == chr(96):
+            end = cmd.find(chr(96), i + 1)
+            if end > i + 1:
+                segs.extend(parse_segments(cmd[i + 1:end]))
+                buf.append(cmd[i:end + 1])
+                has_tok = True
+                i = end + 1
+                continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "{":
+            end = find_matching(cmd, i + 2, "{", "}")
+            if end > i + 2:
+                buf.append(cmd[i:end + 1])
+                has_tok = True
+                i = end + 1
+                continue
+        if in_d:
+            if ch == '"':
+                in_d = False
+            else:
+                buf.append(ch)
+                has_tok = True
+            i += 1
+            continue
+        if ch == "'":
+            in_s = True
+            has_tok = True
+        elif ch == '"':
+            in_d = True
+            has_tok = True
+        elif ch in " \t\r":
+            flush_tok()
+        elif ch in "\n;(){}":
+            flush_seg()
+        elif ch == "|":
+            if i + 1 < n and cmd[i + 1] == "|":
+                i += 1
+            flush_seg()
+        elif ch == "&":
+            if i + 1 < n and cmd[i + 1] == ">":
+                flush_tok()
+                expect_redir = True
+                i += 2 if (i + 2 < n and cmd[i + 2] == ">") else 1
+            else:
+                if i + 1 < n and cmd[i + 1] == "&":
+                    i += 1
+                flush_seg()
+        elif ch in "><":
+            if ch == ">" and i + 1 < n and cmd[i + 1] == "&":
+                flush_tok()
+                i += 2
+                while i < n and cmd[i].isdigit():
+                    i += 1
+                continue
+            if has_tok and "".join(buf).isdigit():
+                buf.clear()
+                has_tok = False
+            else:
+                flush_tok()
+            if i + 1 < n and cmd[i + 1] == ch:
+                i += 1
+            expect_redir = True
+        else:
+            buf.append(ch)
+            has_tok = True
+        i += 1
+    flush_seg()
+    return segs
+
+def strip_wrappers(toks):
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', t):
+            i += 1
+            continue
+        b = os.path.basename(t)
+        if b in ("command", "exec", "nohup", "time"):
+            i += 1
+            continue
+        if b == "env":
+            i += 1
+            while i < len(toks):
+                if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', toks[i]):
+                    i += 1
+                elif toks[i] == "-u" and i + 1 < len(toks):
+                    i += 2
+                elif toks[i].startswith("-"):
+                    i += 1
+                else:
+                    break
+            continue
+        break
+    return toks[i:]
+
+def extract_shell_c(cargs):
+    i = 0
+    while i < len(cargs):
+        a = cargs[i]
+        if a == "--" or not a.startswith("-") or a == "-":
+            break
+        if a in ("-o", "+o"):
+            i += 2
+            continue
+        if not a.startswith("--") and "c" in a[1:]:
+            return cargs[i + 1] if i + 1 < len(cargs) else None
+        i += 1
+    return None
+
+def extract_git_sub(cargs):
+    i = 0
+    while i < len(cargs):
+        a = cargs[i]
+        if a == "--":
+            i += 1
+            break
+        if not a.startswith("-"):
+            break
+        if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"):
+            i += 2
+        else:
+            i += 1
+    return (cargs[i], cargs[i + 1:]) if i < len(cargs) else (None, [])
+
+def is_write_method(m):
+    return m.strip().upper() in ("POST", "PUT", "DELETE", "PATCH")
+
+def all_urls_local(urls):
+    if not urls:
+        return False
+    for u in urls:
+        host = (urlparse(u).hostname or "").lower()
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            return False
+    return True
+
+def eval_command(cmd):
+    best = ("allow", "worker command allowed")
+    def consider(d, r):
+        nonlocal best
+        if sev[d] > sev[best[0]]:
+            best = (d, r)
+
+    for toks, redirs in parse_segments(cmd):
+        for r in redirs:
+            if is_guard_file(r):
+                consider("deny", "worker cannot modify its own PreToolUse guard files")
+            hit = hits_protected(r)
+            if hit:
+                consider("force_ask", f"redirection to protected path {hit} requires confirmation")
+        if readonly and redirs:
+            consider("deny", "readonly worker cannot execute mutating shell commands")
+        if not toks:
+            continue
+        for t in toks:
+            for c in token_path_cands(t):
+                hit = hits_protected(c)
+                if hit:
+                    consider("force_ask", f"command accesses protected path {hit}")
+        cargs = strip_wrappers(toks)
+        if not cargs:
+            continue
+        cname = os.path.basename(cargs[0])
+        rest = cargs[1:]
+
+        if cname in ("sh", "bash", "zsh"):
+            sub = extract_shell_c(rest)
+            if sub:
+                d, r = eval_command(sub)
+                consider(d, r)
+
+        if cname in mutating_cmds or cname in ("sed", "perl", "python", "python3"):
+            for t in rest:
+                for c in token_path_cands(t):
+                    if is_guard_file(c):
+                        consider("deny", "worker cannot modify its own PreToolUse guard files")
+
+        if cname == "sudo":
+            consider("force_ask", "privileged sudo command requires confirmation")
+        elif cname == "rm":
+            rec = False
+            frc = False
+            targets = []
+            end_opts = False
+            for a in rest:
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("--"):
+                    if a == "--recursive":
+                        rec = True
+                    elif a == "--force":
+                        frc = True
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    if "r" in a[1:] or "R" in a[1:]:
+                        rec = True
+                    if "f" in a[1:]:
+                        frc = True
+                else:
+                    targets.append(a)
+            if rec and frc:
+                for t in targets:
+                    raw = t.strip()
+                    chk = raw[:-2] if raw.endswith("/*") else raw
+                    norm = os.path.normpath(chk) if chk else "/"
+                    rp = resolve_p(chk) if chk else "/"
+                    if raw.rstrip("/") == "" or raw in ("/*", "~", "~/", "~/*", "$HOME", "$HOME/", "$HOME/*", "${HOME}", "${HOME}/", "${HOME}/*") or norm in catastrophic_roots or rp in catastrophic_roots or (home and rp == home):
+                        consider("deny", f"catastrophic destructive command rm -rf {raw} is forbidden")
+                    elif worktree and rp and not within(rp, worktree):
+                        consider("force_ask", f"recursive forced deletion outside workspace ({raw}) requires confirmation")
+        elif cname == "git":
+            sub, sargs = extract_git_sub(rest)
+            if sub == "push":
+                consider("force_ask", "irreversible remote git push requires confirmation")
+            elif sub == "merge":
+                consider("force_ask", "irreversible git merge requires confirmation")
+            elif sub == "rebase":
+                consider("force_ask", "history-rewriting git rebase requires confirmation")
+            elif sub == "reset" and "--hard" in sargs:
+                consider("force_ask", "destructive git reset --hard requires confirmation")
+            elif sub == "clean":
+                hf = False
+                hd = False
+                for a in sargs:
+                    if a == "--":
+                        break
+                    if a == "--force":
+                        hf = True
+                    elif a.startswith("-") and not a.startswith("--"):
+                        if "f" in a[1:]:
+                            hf = True
+                        if "d" in a[1:]:
+                            hd = True
+                if hf and hd:
+                    consider("force_ask", "destructive git clean -fd requires confirmation")
+            if readonly and sub in ("add", "commit", "checkout", "switch", "restore", "apply", "am", "cherry-pick", "stash", "rm", "mv", "branch", "tag", "reset", "clean", "merge", "rebase", "push", "pull"):
+                consider("deny", "readonly worker cannot execute mutating shell commands")
+        elif cname == "gh":
+            pos = []
+            i = 0
+            while i < len(rest):
+                a = rest[i]
+                if a == "--":
+                    break
+                if a.startswith("-"):
+                    if a in ("-R", "--repo"):
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                pos.append(a)
+                if len(pos) >= 2:
+                    break
+                i += 1
+            if len(pos) >= 2:
+                if pos[0] == "pr" and pos[1] == "merge":
+                    consider("force_ask", "irreversible gh pr merge requires confirmation")
+                elif pos[0] in ("issue", "pr") and pos[1] == "comment":
+                    consider("force_ask", f"external gh {pos[0]} comment requires confirmation")
+        elif cname in ("chmod", "chown"):
+            rec = False
+            pos = []
+            end_opts = False
+            for a in rest:
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    if a == "--recursive" or (not a.startswith("--") and "R" in a[1:]):
+                        rec = True
+                else:
+                    pos.append(a)
+            for target in pos[1:]:
+                rp = resolve_p(target)
+                if worktree and rp and not within(rp, worktree):
+                    consider("force_ask", f"{cname} target {target} is outside workspace boundary")
+                elif rp in catastrophic_roots or (rec and (rp == "/" or (home and rp == home))):
+                    consider("force_ask", f"{cname} on system path {target} requires confirmation")
+        elif cname == "curl":
+            is_write = False
+            urls = []
+            i = 0
+            while i < len(rest):
+                a = rest[i]
+                if a in ("-X", "--request"):
+                    if i + 1 < len(rest) and is_write_method(rest[i + 1]):
+                        is_write = True
+                    i += 2
+                    continue
+                if a.startswith("-X") and len(a) > 2:
+                    if is_write_method(a[2:]):
+                        is_write = True
+                elif a.startswith("--request="):
+                    if is_write_method(a.split("=", 1)[1]):
+                        is_write = True
+                elif a in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json", "-F", "--form", "-T", "--upload-file"):
+                    is_write = True
+                    i += 2
+                    continue
+                elif (a.startswith("-d") or a.startswith("-F") or a.startswith("-T")) and len(a) > 2:
+                    is_write = True
+                elif a.startswith(("--data=", "--data-raw=", "--data-binary=", "--data-urlencode=", "--json=", "--form=", "--upload-file=")):
+                    is_write = True
+                elif a in ("-H", "--header", "-o", "--output", "-u", "--user"):
+                    i += 2
+                    continue
+                elif a.startswith("--url="):
+                    u = a.split("=", 1)[1]
+                    if u.startswith(("http://", "https://")):
+                        urls.append(u)
+                elif a.startswith(("http://", "https://")):
+                    urls.append(a)
+                i += 1
+            if is_write and not all_urls_local(urls):
+                consider("force_ask", "non-allowlisted external HTTP write via curl requires confirmation")
+        elif cname == "wget":
+            is_write = False
+            urls = []
+            i = 0
+            while i < len(rest):
+                a = rest[i]
+                if a in ("--post-data", "--post-file", "--body-data", "--body-file"):
+                    is_write = True
+                    i += 2
+                    continue
+                if a.startswith(("--post-data=", "--post-file=", "--body-data=", "--body-file=")):
+                    is_write = True
+                elif a == "--method":
+                    if i + 1 < len(rest) and is_write_method(rest[i + 1]):
+                        is_write = True
+                    i += 2
+                    continue
+                elif a.startswith("--method="):
+                    if is_write_method(a.split("=", 1)[1]):
+                        is_write = True
+                elif a.startswith(("http://", "https://")):
+                    urls.append(a)
+                i += 1
+            if is_write and not all_urls_local(urls):
+                consider("force_ask", "non-allowlisted external HTTP write via wget requires confirmation")
+
+        if readonly:
+            if cname in mutating_cmds or (cname == "sed" and any(a == "-i" or a.startswith("-i") or a == "--in-place" for a in rest)):
+                consider("deny", "readonly worker cannot execute mutating shell commands")
+
+        if best[0] == "deny":
+            return best
+    return best
+
+if tool in ("run_command", "bash", "shell"):
+    cmd = ""
+    for k in ("CommandLine", "commandLine", "command", "cmd"):
+        if isinstance(args.get(k), str) and args.get(k).strip():
+            cmd = args[k]
+            break
+    d, r = eval_command(cmd)
+    emit(d, r)
+
+path_keys = ("Path", "path", "TargetFile", "targetFile", "target_file", "AbsolutePath", "absolutePath", "absolute_path", "DirectoryPath", "directoryPath", "directory_path", "SearchPath", "searchPath", "search_path", "FilePath", "filePath", "file_path")
+paths = [args[k] for k in path_keys if isinstance(args.get(k), str) and args[k].strip()]
+
+if tool in write_tools:
+    for p in paths:
+        if is_guard_file(p):
+            emit("deny", "worker cannot modify its own PreToolUse guard files")
+    if readonly:
+        emit("deny", "readonly worker cannot modify files")
+    for p in paths:
+        hit = hits_protected(p)
+        if hit:
+            emit("force_ask", f"access to protected path {hit} requires confirmation")
+        if worktree and not within(resolve_p(p), worktree):
+            emit("force_ask", f"write outside worker worktree ({p}) requires confirmation")
+    emit("allow", "worker file edit allowed")
+
+if tool in read_tools:
+    for p in paths:
+        if is_worker_readable_space_context(p):
+            continue
+        hit = hits_protected(p)
+        if hit:
+            emit("force_ask", f"access to protected path {hit} requires confirmation")
+    emit("allow", "worker file read allowed")
+
+for p in paths:
+    hit = hits_protected(p)
+    if hit:
+        emit("force_ask", f"access to protected path {hit} requires confirmation")
+
+emit("allow", "tool allowed")
+`
+
+// RenderChiefGuardScript generates an executable PreToolUse guard script for
+// Chief's isolated chief-home directory.
+func RenderChiefGuardScript(cfg ChiefHookScriptConfig) string {
+	if strings.TrimSpace(cfg.BinaryPath) != "" {
+		var args []string
+		args = append(args, shellQuote(cfg.BinaryPath), "guard-hook", "--role", "chief")
+		if cfg.ChiefHome != "" {
+			args = append(args, "--chief-home", shellQuote(cfg.ChiefHome))
+		}
+		if cfg.SpacesDir != "" {
+			args = append(args, "--spaces-dir", shellQuote(cfg.SpacesDir))
+		}
+		if cfg.RexBotsHome != "" {
+			args = append(args, "--home", shellQuote(cfg.RexBotsHome))
+		}
+		return fmt.Sprintf(`#!/bin/sh
+set -u
+if [ -x %s ]; then
+  exec %s
+fi
+printf '{"decision":"force_ask","reason":"rex-bots guard binary unavailable"}\n'
+exit 0
+`, shellQuote(cfg.BinaryPath), strings.Join(args, " "))
+	}
+
+	return fmt.Sprintf(`#!/bin/sh
+set -u
+export REX_BOTS_CHIEF_HOME=%s
+export REX_BOTS_SPACES_DIR=%s
+export REX_BOTS_GUARD_HOME=%s
+
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -c %s
+fi
+
+printf '{"decision":"force_ask","reason":"python3 unavailable for standalone guard script"}\n'
+exit 0
+`, shellQuote(cfg.ChiefHome), shellQuote(cfg.SpacesDir), shellQuote(cfg.RexBotsHome), shellQuote(chiefGuardPython))
+}
+
+const chiefGuardPython = `import json, os, re, shlex, sys
+
+def emit(decision, reason):
+    sys.stdout.write(json.dumps({"decision": decision, "reason": reason}) + "\n")
+    sys.exit(0)
+
+try:
+    payload = json.load(sys.stdin)
+except Exception:
+    emit("force_ask", "invalid PreToolUse JSON payload")
+
+tc = payload.get("toolCall") or {}
+tool = (tc.get("name") or "").strip().lower()
+args = tc.get("args") or {}
+chief_home = os.path.realpath(os.environ.get("REX_BOTS_CHIEF_HOME") or "") if os.environ.get("REX_BOTS_CHIEF_HOME") else ""
+spaces_dir = os.path.realpath(os.environ.get("REX_BOTS_SPACES_DIR") or "") if os.environ.get("REX_BOTS_SPACES_DIR") else ""
+rexbots_home = os.path.realpath(os.environ.get("REX_BOTS_GUARD_HOME") or "") if os.environ.get("REX_BOTS_GUARD_HOME") else ""
+cwd = payload.get("cwd") or chief_home
+home = os.path.realpath(os.path.expanduser("~"))
+
+protected_rel = [".ssh", ".aws", ".gnupg", ".config/rex", ".gemini", ".local/share/rex-bots"]
+protected_roots = [os.path.realpath(os.path.join(home, r)) for r in protected_rel]
+if rexbots_home and rexbots_home not in protected_roots:
+    protected_roots.append(rexbots_home)
+
+def within(p, d):
+    if not p or not d:
+        return False
+    p = os.path.normpath(p)
+    d = os.path.normpath(d)
+    return p == d or p.startswith(d + os.sep)
+
+def resolve_p(p):
+    if not p or p.startswith("http://") or p.startswith("https://"):
+        return ""
+    p = p.replace("${HOME}", home).replace("$HOME", home)
+    p = os.path.expanduser(p)
+    if not os.path.isabs(p) and cwd:
+        p = os.path.join(cwd, p)
+    return os.path.realpath(p) if os.path.isabs(p) else ""
+
+def is_guard_file(p):
+    if not chief_home or not p:
+        return False
+    rp = resolve_p(p)
+    return rp in (
+        os.path.join(chief_home, ".agents", "hooks.json"),
+        os.path.join(chief_home, ".agents", "rexbots-chief-guard.sh"),
+    )
+
+def is_space_context(rp):
+    if not spaces_dir or not within(rp, spaces_dir):
+        return False
+    rel = os.path.relpath(rp, spaces_dir)
+    parts = rel.split(os.sep)
+    return len(parts) == 2 and parts[1] == "context.md"
+
+def hits_protected(p):
+    if not p:
+        return None
+    rp = resolve_p(p)
+    if (chief_home and within(rp, chief_home)) or (spaces_dir and within(rp, spaces_dir)):
+        return None
+    for root in protected_roots:
+        if within(rp, root):
+            return root
+    return None
+
+def has_shell_meta(cmd):
+    in_s = False
+    in_d = False
+    esc = False
+    for i, ch in enumerate(cmd):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_s:
+            esc = True
+            continue
+        if ch == "'" and not in_d:
+            in_s = not in_s
+            continue
+        if ch == '"' and not in_s:
+            in_d = not in_d
+            continue
+        if in_s:
+            continue
+        if ch == "\x60" or (ch == "$" and i + 1 < len(cmd) and cmd[i + 1] == "("):
+            return True
+        if not in_d and ch in ";|&><(){}\n\r":
+            return True
+    return in_s or in_d
+
+write_tools = {
+    "write_file", "edit_file", "write_to_file", "replace_file_content",
+    "multi_replace_file_content", "create_file", "delete_file", "apply_patch", "patch_file",
+}
+
+if tool in ("run_command", "bash", "shell"):
+    cmd = ""
+    for k in ("CommandLine", "commandLine", "command", "cmd"):
+        if isinstance(args.get(k), str) and args.get(k).strip():
+            cmd = args[k].strip()
+            break
+    if not has_shell_meta(cmd):
+        try:
+            toks = shlex.split(cmd)
+        except Exception:
+            toks = []
+        if len(toks) >= 2 and os.path.basename(toks[0]) == "rex-bots" and toks[1] == "chief-ctl":
+            emit("allow", "allowed chief-ctl control command")
+    if chief_home and (".agents/hooks.json" in cmd or ".agents/rexbots-chief-guard.sh" in cmd):
+        if re.search(r'(>|rm\b|mv\b|cp\b|tee\b|sed\b|chmod\b|truncate\b)', cmd):
+            emit("deny", "chief cannot modify its own PreToolUse guard files")
+    if re.search(r'(^|[;&|\s(\{])rm\s+[^\n]*(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)\s+(/(\*|\s|$)|/etc(\s|$)|/private/etc(\s|$)|~(/|\*|\s|$)|\$HOME(\b|/|\*)|\$\{HOME\})', cmd):
+        emit("deny", "catastrophic destructive rm command is forbidden")
+    if re.search(r'(>|>>|\b(rm|mv|cp|mkdir|touch|tee|chmod|chown|patch)\b|\bgit(\s+(-C|-c)\s+\S+|\s+--[a-z-]+(=\S+)?)*\s+(add|commit|checkout|switch|restore|apply|am|cherry-pick|stash|rm|mv|branch|tag|reset|clean|merge|rebase|push|pull)\b)', cmd):
+        emit("deny", "Chief must delegate repo edits to a worktree worker")
+    try:
+        toks = shlex.split(cmd)
+    except Exception:
+        toks = cmd.split()
+    for t in toks:
+        hit = hits_protected(t)
+        if hit:
+            emit("force_ask", f"command accesses protected path {hit}")
+    emit("force_ask", "non-chief-ctl shell command by Chief requires confirmation")
+
+path_keys = ("Path", "path", "TargetFile", "targetFile", "target_file", "AbsolutePath", "absolutePath", "absolute_path", "DirectoryPath", "directoryPath", "directory_path", "SearchPath", "searchPath", "search_path", "FilePath", "filePath", "file_path")
+paths = [args[k] for k in path_keys if isinstance(args.get(k), str) and args[k].strip()]
+
+if tool in write_tools:
+    if not paths:
+        emit("deny", "Chief must delegate repo edits to a worktree worker")
+    for p in paths:
+        if is_guard_file(p):
+            emit("deny", "chief cannot modify its own PreToolUse guard files")
+        rp = resolve_p(p)
+        if not ((chief_home and within(rp, chief_home)) or is_space_context(rp)):
+            emit("deny", "Chief must delegate repo edits to a worktree worker")
+    emit("allow", "chief write within allowed paths")
+
+for p in paths:
+    hit = hits_protected(p)
+    if hit:
+        emit("force_ask", f"access to protected path {hit} requires confirmation")
+
+emit("allow", "tool allowed")
+`
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
