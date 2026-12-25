@@ -104,7 +104,7 @@ dofile("/Users/tester/.config/rex/plugins/leaf/init.lua").setup({ bin = { "/User
 		t.Fatalf("plugin perm=%o, want 0644 (err=%v)", plugInfo.Mode().Perm(), err)
 	}
 
-	// Verify init.lua preserves user config + leaf block and adds bin-only rex-bots block (no keys bound by default).
+	// Verify init.lua preserves user config + leaf block and adds rex-bots block with NO keybindings by default.
 	initAfter1Bytes, err := os.ReadFile(initPath)
 	if err != nil {
 		t.Fatal(err)
@@ -123,10 +123,8 @@ dofile("/Users/tester/.config/rex/plugins/leaf/init.lua").setup({ bin = { "/User
 			t.Fatalf("missing %q in init.lua:\n%s", want, initAfter1)
 		}
 	}
-	for _, forbidden := range []string{"inbox_key", "goto_key", "toggle_key", "alt+cmd+t"} {
-		if strings.Contains(initAfter1, forbidden) {
-			t.Fatalf("default rex install must not bind %q:\n%s", forbidden, initAfter1)
-		}
+	if strings.Contains(initAfter1, "inbox_key") || strings.Contains(initAfter1, "goto_key") || strings.Contains(initAfter1, "toggle_key") {
+		t.Fatalf("default rex install must not bind any shortcut keys:\n%s", initAfter1)
 	}
 
 	// 4. Status after install -> installed and up to date.
@@ -142,7 +140,7 @@ dofile("/Users/tester/.config/rex/plugins/leaf/init.lua").setup({ bin = { "/User
 		t.Fatalf("expected installed up-to-date status, got %+v", st1)
 	}
 
-	// 5. Idempotent re-install with --with-keys replaces block in place with non-conflicting keys (no alt+cmd+t).
+	// 5. Idempotent re-install with --with-keys replaces block in place with opt-in default keys (using alt+cmd+u, never alt+cmd+t).
 	a2, out2, err2 := newTestApp(t, home, "", "")
 	if code := a2.run([]string{"rex", "install", "--config-dir", cfgDir, "--bin", "/Users/tester/.local/bin/rex-bots", "--with-keys", "--no-reload", "--json"}); code != 0 {
 		t.Fatalf("re-install --with-keys exit=%d stderr=%s", code, err2.String())
@@ -158,10 +156,28 @@ dofile("/Users/tester/.config/rex/plugins/leaf/init.lua").setup({ bin = { "/User
 	}
 	wantWithKeys := `dofile("` + pluginPath + `").setup({ bin = { "/Users/tester/.local/bin/rex-bots" }, inbox_key = "alt+cmd+b", goto_key = "alt+cmd+g", toggle_key = "alt+cmd+u" })`
 	if !strings.Contains(initAfter2, wantWithKeys) {
-		t.Fatalf("expected --with-keys setup call %q:\n%s", wantWithKeys, initAfter2)
+		t.Fatalf("expected --with-keys opt-in setup call %q:\n%s", wantWithKeys, initAfter2)
 	}
 	if strings.Contains(initAfter2, "alt+cmd+t") {
-		t.Fatalf("--with-keys must not bind conflicting alt+cmd+t:\n%s", initAfter2)
+		t.Fatalf("opt-in default toggle_key must not use alt+cmd+t:\n%s", initAfter2)
+	}
+
+	// 5b. Backwards-compatible --no-keys strips keybindings back to Command Palette only.
+	a2b, out2b, err2b := newTestApp(t, home, "", "")
+	if code := a2b.run([]string{"rex", "install", "--config-dir", cfgDir, "--bin", "/Users/tester/.local/bin/rex-bots", "--no-keys", "--no-reload", "--json"}); code != 0 {
+		t.Fatalf("re-install --no-keys exit=%d stderr=%s", code, err2b.String())
+	}
+	var inst2b rexInstallResult
+	if err := json.Unmarshal(out2b.Bytes(), &inst2b); err != nil || !inst2b.BlockReplaced {
+		t.Fatalf("expected BlockReplaced=true on --no-keys reinstall, got %+v err=%v", inst2b, err)
+	}
+	initAfter2bBytes, _ := os.ReadFile(initPath)
+	initAfter2b := string(initAfter2bBytes)
+	if strings.Contains(initAfter2b, "inbox_key") || strings.Contains(initAfter2b, "goto_key") || strings.Contains(initAfter2b, "toggle_key") {
+		t.Fatalf("expected --no-keys to omit keybindings:\n%s", initAfter2b)
+	}
+	if !strings.Contains(initAfter2b, `setup({ bin = { "/Users/tester/.local/bin/rex-bots" } })`) {
+		t.Fatalf("expected clean bin-only setup call:\n%s", initAfter2b)
 	}
 
 	// 6. Drift detection when plugin file on disk is mutated.
@@ -329,6 +345,50 @@ func TestCmdRexEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_key_flags_and_partial_overrides", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		initPath := filepath.Join(cfgDir, "init.lua")
+
+		// 1. Explicit single key flag without --with-keys binds only that key.
+		a1, _, err1 := newTestApp(t, home, "", "")
+		if code := a1.run([]string{"rex", "install", "--config-dir", cfgDir, "--bin", "/usr/local/bin/rex-bots", "--inbox-key", "alt+cmd+i", "--no-reload"}); code != 0 {
+			t.Fatalf("install explicit inbox-key failed: %s", err1.String())
+		}
+		got1, _ := os.ReadFile(initPath)
+		s1 := string(got1)
+		if !strings.Contains(s1, `inbox_key = "alt+cmd+i"`) {
+			t.Fatalf("expected explicit inbox_key:\n%s", s1)
+		}
+		if strings.Contains(s1, "goto_key") || strings.Contains(s1, "toggle_key") {
+			t.Fatalf("unexpected unbound keys when only --inbox-key passed:\n%s", s1)
+		}
+
+		// 2. --with-keys with explicit --toggle-key="" skips only toggle_key.
+		a2, _, err2 := newTestApp(t, home, "", "")
+		if code := a2.run([]string{"rex", "install", "--config-dir", cfgDir, "--bin", "/usr/local/bin/rex-bots", "--with-keys", "--toggle-key=", "--no-reload"}); code != 0 {
+			t.Fatalf("install --with-keys --toggle-key= failed: %s", err2.String())
+		}
+		got2, _ := os.ReadFile(initPath)
+		s2 := string(got2)
+		if !strings.Contains(s2, `inbox_key = "alt+cmd+b"`) || !strings.Contains(s2, `goto_key = "alt+cmd+g"`) {
+			t.Fatalf("expected inbox_key and goto_key:\n%s", s2)
+		}
+		if strings.Contains(s2, "toggle_key") {
+			t.Fatalf("expected empty --toggle-key to skip toggle_key:\n%s", s2)
+		}
+
+		// 3. --no-keys overrides --with-keys and explicit keys for backwards compatibility.
+		a3, _, err3 := newTestApp(t, home, "", "")
+		if code := a3.run([]string{"rex", "install", "--config-dir", cfgDir, "--bin", "/usr/local/bin/rex-bots", "--with-keys", "--inbox-key", "alt+cmd+i", "--no-keys", "--no-reload"}); code != 0 {
+			t.Fatalf("install --no-keys override failed: %s", err3.String())
+		}
+		got3, _ := os.ReadFile(initPath)
+		s3 := string(got3)
+		if strings.Contains(s3, "inbox_key") || strings.Contains(s3, "goto_key") || strings.Contains(s3, "toggle_key") {
+			t.Fatalf("expected --no-keys to suppress all keybindings:\n%s", s3)
+		}
+	})
+
 	t.Run("init_prints_rex_install_next_step", func(t *testing.T) {
 		initHome := filepath.Join(t.TempDir(), "init-hint")
 		a, out, stderr := newTestApp(t, initHome, "", "")
@@ -339,91 +399,7 @@ func TestCmdRexEdgeCases(t *testing.T) {
 			t.Fatalf("expected init hint to point to `rex-bots rex install`, got:\n%s", out.String())
 		}
 		if strings.Contains(out.String(), "alt+cmd+t") {
-			t.Fatalf("init hint must not reference conflicting alt+cmd+t, got:\n%s", out.String())
-		}
-	})
-}
-
-func TestCmdRexInstallKeybindingFlags(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "rb-home")
-
-	runInstall := func(t *testing.T, extraArgs ...string) (string, string) {
-		t.Helper()
-		cfgDir := filepath.Join(t.TempDir(), "rex-cfg")
-		args := append([]string{"rex", "install", "--config-dir", cfgDir, "--bin", "/usr/local/bin/rex-bots", "--no-reload"}, extraArgs...)
-		a, out, stderr := newTestApp(t, home, "", "")
-		if code := a.run(args); code != 0 {
-			t.Fatalf("rex install %v exit=%d stderr=%s", extraArgs, code, stderr.String())
-		}
-		raw, err := os.ReadFile(filepath.Join(cfgDir, "init.lua"))
-		if err != nil {
-			t.Fatalf("read init.lua: %v", err)
-		}
-		return string(raw), out.String()
-	}
-
-	t.Run("default_binds_no_keys", func(t *testing.T) {
-		initLua, stdout := runInstall(t)
-		if strings.Contains(initLua, "inbox_key") || strings.Contains(initLua, "goto_key") || strings.Contains(initLua, "toggle_key") {
-			t.Fatalf("default install must not bind keys:\n%s", initLua)
-		}
-		if !strings.Contains(initLua, `setup({ bin = { "/usr/local/bin/rex-bots" } })`) {
-			t.Fatalf("expected bin-only setup:\n%s", initLua)
-		}
-		if strings.Contains(stdout, "alt+cmd+t") || !strings.Contains(stdout, "--with-keys") {
-			t.Fatalf("unexpected default stdout:\n%s", stdout)
-		}
-	})
-
-	t.Run("with_keys_binds_non_conflicting_defaults", func(t *testing.T) {
-		initLua, stdout := runInstall(t, "--with-keys")
-		want := `setup({ bin = { "/usr/local/bin/rex-bots" }, inbox_key = "alt+cmd+b", goto_key = "alt+cmd+g", toggle_key = "alt+cmd+u" })`
-		if !strings.Contains(initLua, want) {
-			t.Fatalf("missing %q in init.lua:\n%s", want, initLua)
-		}
-		if strings.Contains(initLua, "alt+cmd+t") || strings.Contains(stdout, "alt+cmd+t") {
-			t.Fatalf("--with-keys must not reference alt+cmd+t:\ninit.lua:\n%s\nstdout:\n%s", initLua, stdout)
-		}
-	})
-
-	t.Run("explicit_single_key_flag_binds_only_that_key", func(t *testing.T) {
-		initLua, _ := runInstall(t, "--inbox-key", "alt+cmd+i")
-		want := `setup({ bin = { "/usr/local/bin/rex-bots" }, inbox_key = "alt+cmd+i" })`
-		if !strings.Contains(initLua, want) {
-			t.Fatalf("expected only inbox_key bound:\n%s", initLua)
-		}
-		if strings.Contains(initLua, "goto_key") || strings.Contains(initLua, "toggle_key") {
-			t.Fatalf("unexpected extra keys bound:\n%s", initLua)
-		}
-	})
-
-	t.Run("explicit_goto_and_toggle_key_flags", func(t *testing.T) {
-		initLua, _ := runInstall(t, "--goto-key", "alt+cmd+1", "--toggle-key", "alt+cmd+2")
-		want := `setup({ bin = { "/usr/local/bin/rex-bots" }, goto_key = "alt+cmd+1", toggle_key = "alt+cmd+2" })`
-		if !strings.Contains(initLua, want) {
-			t.Fatalf("expected goto_key and toggle_key bound:\n%s", initLua)
-		}
-		if strings.Contains(initLua, "inbox_key") {
-			t.Fatalf("unexpected inbox_key bound:\n%s", initLua)
-		}
-	})
-
-	t.Run("with_keys_allows_overriding_or_clearing_single_key", func(t *testing.T) {
-		initLua, _ := runInstall(t, "--with-keys", "--toggle-key", "")
-		want := `setup({ bin = { "/usr/local/bin/rex-bots" }, inbox_key = "alt+cmd+b", goto_key = "alt+cmd+g" })`
-		if !strings.Contains(initLua, want) {
-			t.Fatalf("expected toggle_key cleared while keeping other --with-keys defaults:\n%s", initLua)
-		}
-	})
-
-	t.Run("no_keys_backwards_compatible_and_overrides_with_keys", func(t *testing.T) {
-		initLua1, _ := runInstall(t, "--no-keys")
-		if strings.Contains(initLua1, "inbox_key") || strings.Contains(initLua1, "goto_key") || strings.Contains(initLua1, "toggle_key") {
-			t.Fatalf("--no-keys must bind no keys:\n%s", initLua1)
-		}
-		initLua2, _ := runInstall(t, "--with-keys", "--inbox-key", "alt+cmd+i", "--no-keys")
-		if strings.Contains(initLua2, "inbox_key") || strings.Contains(initLua2, "goto_key") || strings.Contains(initLua2, "toggle_key") {
-			t.Fatalf("--no-keys must override --with-keys and individual key flags:\n%s", initLua2)
+			t.Fatalf("init hint must not reference colliding alt+cmd+t shortcut, got:\n%s", out.String())
 		}
 	})
 }

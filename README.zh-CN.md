@@ -81,13 +81,9 @@ rex-bots doctor
 <details>
 <summary><strong>Rex 命令面板动作、可选快捷键与常用生命周期命令</strong></summary>
 
-默认情况下，`rex-bots rex install` **不会绑定任何快捷键**，仅在 Rex 命令面板（Command Palette）注册三个动作（`Rex Bots: Needs You Inbox`、`Rex Bots: Go to bots Session`、`Rex Bots: Toggle Board`）。
+默认情况下，`rex-bots rex install` 仅在 Rex Command Palette 中注册动作（`Rex Bots: Needs You Inbox`、`Rex Bots: Go to bots Session`、`Rex Bots: Toggle Board`），**不绑定任何全局快捷键**。
 
-如需启用推荐快捷键组合（或通过 `--inbox-key` / `--goto-key` / `--toggle-key` 单独绑定）：
-
-```bash
-rex-bots rex install --with-keys
-```
+如需开启默认快捷键，可显式执行 `rex-bots rex install --with-keys`（或单独通过 `--inbox-key` / `--goto-key` / `--toggle-key` 指定；`--no-keys` 保留向后兼容）：
 
 - `alt+cmd+b` — 呼出全局 `Needs You` 收件箱（`rex.ui.pick`）
 - `alt+cmd+g` — 一键跳转到 `bots` 工作区（左侧 42% L2 看板 / 右侧 58% Chief 窗格）
@@ -114,41 +110,27 @@ rex-bots rex install --with-keys
 
 ## 可选 macOS iMessage 通道（默认关闭）
 
-`rex-bots` 内置了一个仅限 macOS 的可选 iMessage 自对话（Self-chat）通道（`internal/imessage`），用于在离开电脑时接收 `Needs You` 提醒并直接回复审批。
+`rex-bots` 内置了一个**可选、仅限 macOS** 的 iMessage 注意力通道，方便在离开电脑时远程处理 `Needs You` 审批。该功能**默认关闭**（`imessage.enabled: false`）—— 除非你显式启用并配置 `self_handle`，否则 `rex-bots` 绝不会读取 `chat.db` 或调用 `Messages.app`。
 
-- **默认关闭**：除非在 `~/.local/share/rex-bots/config.json` 中显式开启，否则完全不启用。
-- **读取范围**：以**只读（read-only）** SQLite 模式访问 `~/Library/Messages/chat.db`（仅 macOS；需授予“完全磁盘访问权限” / Full Disk Access）。查询在 SQL 层严格限定为你配置的 `self_handle` 自对话会话（`chat_identifier = self_handle AND service_name = 'iMessage'`），绝不读取其他联系人的聊天记录。
-- **发送方式**：通过本机 `Messages.app`（`osascript` 静态 stdin 脚本 + `argv` 传参）向且仅向 `self_handle` 发送带 `[rex-bots]` 前缀的 `Needs You` 通知并接收你的审批回复，对任何其他收件人默认 fail-closed 拒绝发送。
-
-### 启用与验证
-
-在 `~/.local/share/rex-bots/config.json`（权限 `0600`）中添加 `"imessage"` 配置块，并填入你自己的手机号或 Apple ID 邮箱：
+- **读取边界与权限**：在 macOS 上显式开启后，守护进程以**只读**方式轮询 `~/Library/Messages/chat.db`（需为运行 `rex-bots` 的终端或进程授予**完全磁盘访问权限 / Full Disk Access**），并且查询严格限定在你配置的 `self_handle` 自聊会话（Self-chat）内，不会读取与其他联系人的对话。
+- **收发机制**：出站通知通过 `Messages.app`（`osascript`）严格仅发送给 `self_handle`（任何非 `self_handle` 收件人均 fail-closed 拒绝），消息体统一附带 `[rex-bots]` 前缀并记录内容哈希防止回声循环，且仅在桌面空闲超过 `idle_threshold_sec`（默认 `600` 秒）后才外发。入站通过轮询 `chat.db` 识别你在自聊中的文字回复或 Tapback（如 👍 批准 / 👎 拒绝）来回写 `Needs You` 决策。
+- **配置示例**（`~/.local/share/rex-bots/config.json`，权限 `0600`）：
 
 ```json
 {
   "imessage": {
     "enabled": true,
-    "self_handle": "+15550100000"
+    "self_handle": "you@example.com",
+    "idle_threshold_sec": 600,
+    "poll_interval_sec": 3
   }
 }
 ```
 
-*（`self_handle` 也可填写 Apple ID 邮箱，例如 `"you@example.com"`。）*
-
-在发送真实消息前，可使用以下只读 / dry-run 命令安全检查通道状态：
-
-```bash
-# 查看通道配置与运行状态（只读，绝不自动拉起守护进程）
-rex-bots channel status
-
-# 运行严格只读诊断（检查 self_handle、Full Disk Access / chat.db 与 osascript）
-rex-bots channel doctor
-
-# 校验消息格式与就绪状态（默认 --dry-run=true，不会发送真实消息）
-rex-bots channel test
-```
-
-仅当你希望向自己的 `self_handle` 发送真实连通性测试消息时，再显式传入 `rex-bots channel test --dry-run=false`。
+- **状态检查、诊断与测试命令**（默认均严格只读）：
+  - `rex-bots channel status` — 查看通道启用与健康状态（绝不自动拉起守护进程）
+  - `rex-bots channel doctor` — 严格只读诊断 `self_handle`、完全磁盘访问权限 / `chat.db` 与 `osascript` 可用性，不发送任何消息
+  - `rex-bots channel test` — 默认 `--dry-run=true` 仅做离线/格式校验，不发真实消息；显式传 `--dry-run=false` 才会向 `self_handle` 发送一条测试消息
 
 ---
 
