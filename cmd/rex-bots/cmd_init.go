@@ -189,8 +189,8 @@ func prepareChiefHome(paths *config.Paths, binaryPath string) error {
 	return nil
 }
 
-// resolveDelegateBinary returns binaryPath if it looks like a real rex-bots
-// binary on disk; otherwise returns "" so guard falls back to its standalone script.
+// resolveDelegateBinary returns binaryPath if it looks like a real, non-ephemeral
+// rex-bots binary on disk; otherwise returns "" so guard falls back to its standalone script.
 func resolveDelegateBinary(binaryPath string) string {
 	p := strings.TrimSpace(binaryPath)
 	if p == "" {
@@ -198,6 +198,9 @@ func resolveDelegateBinary(binaryPath string) string {
 	}
 	base := filepath.Base(p)
 	if strings.HasSuffix(base, ".test") {
+		return ""
+	}
+	if isEphemeralBuildPath(p) {
 		return ""
 	}
 	info, err := os.Stat(p)

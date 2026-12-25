@@ -25,29 +25,46 @@ func (st SpaceStatus) Valid() bool {
 	return st == SpaceStatusActive || st == SpaceStatusArchived
 }
 
+// SpacePermissionPolicy controls approval strictness per space.
+type SpacePermissionPolicy string
+
+const (
+	SpacePolicyStrict   SpacePermissionPolicy = "strict"
+	SpacePolicyStandard SpacePermissionPolicy = "standard"
+	SpacePolicyTrusted  SpacePermissionPolicy = "trusted"
+)
+
+func (p SpacePermissionPolicy) Valid() bool {
+	return p == SpacePolicyStrict || p == SpacePolicyStandard || p == SpacePolicyTrusted
+}
+
 // Space corresponds to the `spaces` table.
 type Space struct {
-	ID              string
-	Slug            string
-	Name            string
-	Objective       string
-	RepoPaths       []string
-	ContextPath     string
-	ContextRevision int64
-	Status          SpaceStatus
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID                string
+	Slug              string
+	Name              string
+	Objective         string
+	RepoPaths         []string
+	ContextPath       string
+	ContextRevision   int64
+	Status            SpaceStatus
+	PermissionPolicy  SpacePermissionPolicy
+	AutoReviewDefault bool
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 // CreateSpaceParams specifies fields for creating a new space.
 type CreateSpaceParams struct {
-	ID          string
-	Slug        string
-	Name        string
-	Objective   string
-	RepoPaths   []string
-	ContextPath string
-	Status      SpaceStatus
+	ID                string
+	Slug              string
+	Name              string
+	Objective         string
+	RepoPaths         []string
+	ContextPath       string
+	Status            SpaceStatus
+	PermissionPolicy  SpacePermissionPolicy
+	AutoReviewDefault *bool
 }
 
 // UpdateSpaceParams updates mutable metadata on a space.
@@ -101,6 +118,18 @@ func (s *Store) CreateSpace(ctx context.Context, p CreateSpaceParams) (*Space, e
 		return nil, fmt.Errorf("store: marshal repo_paths: %w", err)
 	}
 
+	policy := p.PermissionPolicy
+	if policy == "" {
+		policy = SpacePolicyStandard
+	}
+	if !policy.Valid() {
+		return nil, fmt.Errorf("%w: invalid space permission_policy %q", ErrInvalidInput, policy)
+	}
+	autoReview := true
+	if p.AutoReviewDefault != nil {
+		autoReview = *p.AutoReviewDefault
+	}
+
 	now := nowUTC()
 	nowStr := formatTime(now)
 
@@ -108,9 +137,10 @@ func (s *Store) CreateSpace(ctx context.Context, p CreateSpaceParams) (*Space, e
 		_, execErr := tx.ExecContext(ctx, `
 			INSERT INTO spaces (
 				id, slug, name, objective, repo_paths_json, context_path,
-				context_revision, status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
-			id, slug, name, p.Objective, string(reposJSON), contextPath, string(status), nowStr, nowStr,
+				context_revision, status, permission_policy, auto_review_default, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+			id, slug, name, p.Objective, string(reposJSON), contextPath,
+			string(status), string(policy), boolToInt(autoReview), nowStr, nowStr,
 		)
 		if execErr != nil {
 			if isUniqueConstraintErr(execErr) {
@@ -125,16 +155,18 @@ func (s *Store) CreateSpace(ctx context.Context, p CreateSpaceParams) (*Space, e
 	}
 
 	return &Space{
-		ID:              id,
-		Slug:            slug,
-		Name:            name,
-		Objective:       p.Objective,
-		RepoPaths:       append([]string(nil), repos...),
-		ContextPath:     contextPath,
-		ContextRevision: 1,
-		Status:          status,
-		CreatedAt:       now,
-		UpdatedAt:       now,
+		ID:                id,
+		Slug:              slug,
+		Name:              name,
+		Objective:         p.Objective,
+		RepoPaths:         append([]string(nil), repos...),
+		ContextPath:       contextPath,
+		ContextRevision:   1,
+		Status:            status,
+		PermissionPolicy:  policy,
+		AutoReviewDefault: autoReview,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}, nil
 }
 
@@ -142,7 +174,7 @@ func (s *Store) CreateSpace(ctx context.Context, p CreateSpaceParams) (*Space, e
 func (s *Store) GetSpace(ctx context.Context, id string) (*Space, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, slug, name, objective, repo_paths_json, context_path,
-		       context_revision, status, created_at, updated_at
+		       context_revision, status, permission_policy, auto_review_default, created_at, updated_at
 		FROM spaces WHERE id = ?`, id)
 	sp, err := scanSpace(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -155,7 +187,7 @@ func (s *Store) GetSpace(ctx context.Context, id string) (*Space, error) {
 func (s *Store) GetSpaceBySlug(ctx context.Context, slug string) (*Space, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, slug, name, objective, repo_paths_json, context_path,
-		       context_revision, status, created_at, updated_at
+		       context_revision, status, permission_policy, auto_review_default, created_at, updated_at
 		FROM spaces WHERE slug = ?`, slug)
 	sp, err := scanSpace(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -168,7 +200,7 @@ func (s *Store) GetSpaceBySlug(ctx context.Context, slug string) (*Space, error)
 func (s *Store) ListSpaces(ctx context.Context, f ListSpacesFilter) ([]Space, error) {
 	query := `
 		SELECT id, slug, name, objective, repo_paths_json, context_path,
-		       context_revision, status, created_at, updated_at
+		       context_revision, status, permission_policy, auto_review_default, created_at, updated_at
 		FROM spaces`
 	var args []any
 	if f.Status != "" {
@@ -276,7 +308,7 @@ func (s *Store) BumpSpaceContextRevision(ctx context.Context, spaceID string, ex
 		}
 		sp, scanErr := scanSpace(tx.QueryRowContext(ctx, `
 			SELECT id, slug, name, objective, repo_paths_json, context_path,
-			       context_revision, status, created_at, updated_at
+			       context_revision, status, permission_policy, auto_review_default, created_at, updated_at
 			FROM spaces WHERE id = ?`, spaceID))
 		if scanErr != nil {
 			return scanErr
@@ -288,6 +320,46 @@ func (s *Store) BumpSpaceContextRevision(ctx context.Context, spaceID string, ex
 		return nil, err
 	}
 	return updated, nil
+}
+
+// SetSpacePolicy updates permission_policy and optional auto_review_default on a space.
+func (s *Store) SetSpacePolicy(ctx context.Context, spaceID string, policy SpacePermissionPolicy, autoReviewDefault *bool) (*Space, error) {
+	if strings.TrimSpace(spaceID) == "" {
+		return nil, fmt.Errorf("%w: space_id is required", ErrInvalidInput)
+	}
+	if policy != "" && !policy.Valid() {
+		return nil, fmt.Errorf("%w: invalid permission_policy %q", ErrInvalidInput, policy)
+	}
+	nowStr := formatTime(nowUTC())
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var curPolicy string
+		var curAuto int
+		if err := tx.QueryRowContext(ctx, `SELECT permission_policy, auto_review_default FROM spaces WHERE id = ?`, spaceID).Scan(&curPolicy, &curAuto); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: space %s", ErrNotFound, spaceID)
+			}
+			return fmt.Errorf("store: load space policy: %w", err)
+		}
+		nextPolicy := curPolicy
+		if policy != "" {
+			nextPolicy = string(policy)
+		}
+		nextAuto := curAuto
+		if autoReviewDefault != nil {
+			nextAuto = boolToInt(*autoReviewDefault)
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE spaces SET permission_policy = ?, auto_review_default = ?, updated_at = ?
+			WHERE id = ?`, nextPolicy, nextAuto, nowStr, spaceID)
+		if err != nil {
+			return fmt.Errorf("store: update space policy: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetSpace(ctx, spaceID)
 }
 
 // ArchiveSpace sets a space's status to archived.
@@ -318,16 +390,23 @@ func scanSpace(r rowScanner) (*Space, error) {
 		sp         Space
 		reposJSON  string
 		status     string
+		policy     string
+		autoReview int
 		createdStr string
 		updatedStr string
 	)
 	if err := r.Scan(
 		&sp.ID, &sp.Slug, &sp.Name, &sp.Objective, &reposJSON, &sp.ContextPath,
-		&sp.ContextRevision, &status, &createdStr, &updatedStr,
+		&sp.ContextRevision, &status, &policy, &autoReview, &createdStr, &updatedStr,
 	); err != nil {
 		return nil, err
 	}
 	sp.Status = SpaceStatus(status)
+	sp.PermissionPolicy = SpacePermissionPolicy(policy)
+	if sp.PermissionPolicy == "" {
+		sp.PermissionPolicy = SpacePolicyStandard
+	}
+	sp.AutoReviewDefault = autoReview != 0
 	if err := json.Unmarshal([]byte(reposJSON), &sp.RepoPaths); err != nil {
 		return nil, fmt.Errorf("store: unmarshal space repo_paths_json: %w", err)
 	}

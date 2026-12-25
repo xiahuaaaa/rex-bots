@@ -640,7 +640,8 @@ func TestDispatchesConcurrencySlotsReviewLockFlowAndSummaryTruncation(t *testing
 		t.Fatalf("CountActiveDispatches = %d (err=%v), want %d", activeCount, err, maxSlots)
 	}
 
-	// Verify blocked_perm and handed_to_human still hold active slots; done releases a slot.
+	// Verify blocked_perm releases its execution slot (Bunny §4.1) while handed_to_human
+	// continues to hold an active slot, allowing a queued dispatch to acquire the freed slot.
 	runningList, err := st.ListDispatches(ctx, ListDispatchesFilter{States: []DispatchState{DispatchStateRunning}})
 	if err != nil || len(runningList) != maxSlots {
 		t.Fatalf("runningList len = %d (err=%v), want %d", len(runningList), err, maxSlots)
@@ -652,14 +653,33 @@ func TestDispatchesConcurrencySlotsReviewLockFlowAndSummaryTruncation(t *testing
 		t.Fatalf("UpdateDispatchState handed_to_human: %v", err)
 	}
 	activeCount, err = st.CountActiveDispatches(ctx)
-	if err != nil || activeCount != maxSlots {
-		t.Fatalf("CountActiveDispatches with blocked_perm+handed_to_human = %d, want %d", activeCount, maxSlots)
+	if err != nil || activeCount != maxSlots-1 {
+		t.Fatalf("CountActiveDispatches with 1 blocked_perm + 1 handed_to_human = %d, want %d", activeCount, maxSlots-1)
 	}
 
-	// Complete one dispatch with a huge (>4k token) final summary and verify head+tail truncation.
+	// Because blocked_perm freed a slot, a queued dispatch can immediately acquire it.
+	queuedList, err := st.ListDispatches(ctx, ListDispatchesFilter{States: []DispatchState{DispatchStateQueued}})
+	if err != nil || len(queuedList) == 0 {
+		t.Fatalf("expected remaining queued dispatches, got %d (err=%v)", len(queuedList), err)
+	}
+	ok, err := st.AcquireDispatchSlot(ctx, queuedList[0].ID, maxSlots)
+	if err != nil || !ok {
+		t.Fatalf("expected AcquireDispatchSlot to succeed after blocked_perm freed slot: ok=%v err=%v", ok, err)
+	}
+	activeCount, err = st.CountActiveDispatches(ctx)
+	if err != nil || activeCount != maxSlots {
+		t.Fatalf("CountActiveDispatches after refilling slot = %d, want %d", activeCount, maxSlots)
+	}
+	// With all maxSlots occupied (3 running + 1 handed_to_human), next queued dispatch cannot acquire.
+	ok2, err := st.AcquireDispatchSlot(ctx, queuedList[1].ID, maxSlots)
+	if err != nil || ok2 {
+		t.Fatalf("expected AcquireDispatchSlot to fail when slots full (handed_to_human holds slot): ok=%v err=%v", ok2, err)
+	}
+
+	// Complete one running dispatch with a huge (>4k token) final summary and verify head+tail truncation.
 	hugeSummary := "HEADER_MARKER " + strings.Repeat("payload-token-word ", 5000) + "FOOTER_MARKER"
 	completed, err := st.CompleteDispatch(ctx, CompleteDispatchParams{
-		DispatchID:      runningList[0].ID,
+		DispatchID:      runningList[2].ID,
 		State:           DispatchStateDone,
 		FinalSummary:    hugeSummary,
 		FinalReportPath: "/tmp/full-report.md",
@@ -676,25 +696,21 @@ func TestDispatchesConcurrencySlotsReviewLockFlowAndSummaryTruncation(t *testing
 		t.Fatalf("truncated summary still too large: %d tokens", EstimateTokens(completed.FinalSummary))
 	}
 
-	// Now 1 slot is free, so a queued dispatch can acquire it.
-	queuedList, err := st.ListDispatches(ctx, ListDispatchesFilter{States: []DispatchState{DispatchStateQueued}})
-	if err != nil || len(queuedList) == 0 {
-		t.Fatalf("expected remaining queued dispatches, got %d (err=%v)", len(queuedList), err)
-	}
-	ok, err := st.AcquireDispatchSlot(ctx, queuedList[0].ID, maxSlots)
-	if err != nil || !ok {
-		t.Fatalf("expected AcquireDispatchSlot to succeed after freeing slot: ok=%v err=%v", ok, err)
+	// Now 1 slot is free again, so another queued dispatch can acquire it.
+	ok3, err := st.AcquireDispatchSlot(ctx, queuedList[1].ID, maxSlots)
+	if err != nil || !ok3 {
+		t.Fatalf("expected AcquireDispatchSlot to succeed after completing running dispatch: ok=%v err=%v", ok3, err)
 	}
 
 	// Test triage attempts and session metadata updates.
-	attempts, err := st.IncrementDispatchTriageAttempts(ctx, runningList[2].ID)
+	attempts, err := st.IncrementDispatchTriageAttempts(ctx, runningList[3].ID)
 	if err != nil || attempts != 1 {
 		t.Fatalf("IncrementDispatchTriageAttempts = %d (err=%v), want 1", attempts, err)
 	}
 	convID := "conv-uuid-1234"
 	rexBlock := "blk_99"
 	sessUpdated, err := st.UpdateDispatchSession(ctx, UpdateDispatchSessionParams{
-		DispatchID:     runningList[2].ID,
+		DispatchID:     runningList[3].ID,
 		ConversationID: &convID,
 		RexBlockID:     &rexBlock,
 	})
@@ -703,7 +719,7 @@ func TestDispatchesConcurrencySlotsReviewLockFlowAndSummaryTruncation(t *testing
 	}
 
 	// End-to-end independent review lock -> hard refuse close -> claim verdict -> unlock -> close.
-	workerDisp := runningList[0]
+	workerDisp := runningList[2]
 	revDisp, lockedItem, err := st.CreateReviewDispatch(ctx, CreateReviewDispatchParams{
 		ReviewOfID:   workerDisp.ID,
 		Model:        "gemini-4-neon",
@@ -1332,5 +1348,251 @@ func TestStoreReviewAndOwnershipInvariants(t *testing.T) {
 	})
 	if err != nil || unlocked.ReviewLocked {
 		t.Fatalf("ClaimReviewVerdict rev2 failed: unlocked=%+v err=%v", unlocked, err)
+	}
+}
+
+func TestWorkingStateDualBucket7030Quota(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+
+	// Case 1: Flood Bucket A (constraints/corrections) with newer entries AFTER seeding
+	// older open_question / context_gap entries. Without 70/30 dual-bucket floor, the
+	// newer constraints would completely evict Bucket B.
+	q1, err := st.AddWorkingState(ctx, AddWorkingStateParams{
+		Scope:   GlobalScope,
+		Kind:    WorkingStateKindOpenQuestion,
+		Content: "Open question 1: should API retries use jittered exponential backoff?",
+	})
+	if err != nil {
+		t.Fatalf("AddWorkingState q1: %v", err)
+	}
+	g1, err := st.AddWorkingState(ctx, AddWorkingStateParams{
+		Scope:   GlobalScope,
+		Kind:    WorkingStateKindContextGap,
+		Content: "Context gap 1: missing production rate-limit ceiling for webhook endpoint.",
+	})
+	if err != nil {
+		t.Fatalf("AddWorkingState g1: %v", err)
+	}
+
+	// Ensure constraints have strictly later timestamps so pure recency ordering would push q1/g1 out.
+	time.Sleep(5 * time.Millisecond)
+	for i := 0; i < 12; i++ {
+		kind := WorkingStateKindConstraint
+		if i%2 == 1 {
+			kind = WorkingStateKindCorrection
+		}
+		if _, err := st.AddWorkingState(ctx, AddWorkingStateParams{
+			Scope:   GlobalScope,
+			Kind:    kind,
+			Content: fmt.Sprintf("Constraint %02d: %s", i, strings.Repeat("ruleword ", 28)),
+		}); err != nil {
+			t.Fatalf("AddWorkingState constraint %d: %v", i, err)
+		}
+	}
+
+	res, err := st.QueryActiveWorkingStateBudget(ctx, []string{GlobalScope}, 200, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("QueryActiveWorkingStateBudget: %v", err)
+	}
+	if res.TotalTokens > 200 {
+		t.Fatalf("TotalTokens=%d exceeds budget 200", res.TotalTokens)
+	}
+	if !res.Truncated || res.OmittedCount == 0 {
+		t.Fatalf("expected truncated dual-bucket result, got %+v", res)
+	}
+	var gotA, gotB int
+	var hasQ1, hasG1 bool
+	for _, e := range res.Entries {
+		switch e.Kind {
+		case WorkingStateKindOpenQuestion, WorkingStateKindContextGap:
+			gotB++
+			if e.ID == q1.ID {
+				hasQ1 = true
+			}
+			if e.ID == g1.ID {
+				hasG1 = true
+			}
+		default:
+			gotA++
+		}
+	}
+	if gotA == 0 || gotB == 0 || !hasQ1 || !hasG1 {
+		t.Fatalf("70/30 floor failed: gotA=%d gotB=%d hasQ1=%v hasG1=%v entries=%d", gotA, gotB, hasQ1, hasG1, len(res.Entries))
+	}
+
+	// Case 2: Unused Bucket A budget lends freely to Bucket B (space scope with ONLY open_questions).
+	spOnlyB := SpaceScope("sp_only_b")
+	for i := 0; i < 6; i++ {
+		if _, err := st.AddWorkingState(ctx, AddWorkingStateParams{
+			Scope:   spOnlyB,
+			Kind:    WorkingStateKindOpenQuestion,
+			Content: fmt.Sprintf("Question %d: %s", i, strings.Repeat("detail ", 12)),
+		}); err != nil {
+			t.Fatalf("AddWorkingState spOnlyB %d: %v", i, err)
+		}
+	}
+	resB, err := st.QueryActiveWorkingStateBudget(ctx, []string{spOnlyB}, 180, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("QueryActiveWorkingStateBudget(only B): %v", err)
+	}
+	// 30% of 180 = 54 tokens (only 1-2 entries), but borrowing Bucket A's unused 70% allows >3 entries.
+	if len(resB.Entries) < 4 || resB.TotalTokens <= 60 || resB.TotalTokens > 180 {
+		t.Fatalf("expected Bucket B to borrow unused Bucket A budget: len=%d tokens=%d", len(resB.Entries), resB.TotalTokens)
+	}
+
+	// Case 3: Single oversized open_question (> 30% floor) still gets guaranteed truncated slot when Bucket A is full.
+	spOversized := SpaceScope("sp_oversized_b")
+	if _, err := st.AddWorkingState(ctx, AddWorkingStateParams{
+		Scope:   spOversized,
+		Kind:    WorkingStateKindOpenQuestion,
+		Content: "CRITICAL_OPEN_Q: " + strings.Repeat("questionword ", 80), // > 60 tokens
+	}); err != nil {
+		t.Fatalf("AddWorkingState oversized Q: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	for i := 0; i < 6; i++ {
+		if _, err := st.AddWorkingState(ctx, AddWorkingStateParams{
+			Scope:   spOversized,
+			Kind:    WorkingStateKindConstraint,
+			Content: fmt.Sprintf("C%d: %s", i, strings.Repeat("rule ", 30)),
+		}); err != nil {
+			t.Fatalf("AddWorkingState spOversized constraint %d: %v", i, err)
+		}
+	}
+	resOver, err := st.QueryActiveWorkingStateBudget(ctx, []string{spOversized}, 160, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("QueryActiveWorkingStateBudget(oversized): %v", err)
+	}
+	foundOversizedQ := false
+	for _, e := range resOver.Entries {
+		if e.Kind == WorkingStateKindOpenQuestion && strings.Contains(e.Content, "CRITICAL_OPEN_Q") {
+			foundOversizedQ = true
+		}
+	}
+	if !foundOversizedQ || resOver.TotalTokens > 160 {
+		t.Fatalf("oversized open_question was evicted or exceeded budget: found=%v total=%d", foundOversizedQ, resOver.TotalTokens)
+	}
+}
+
+func TestDispatchWorkspaceModeVerbatimAndMachineCheck(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+
+	sp, err := st.CreateSpace(ctx, CreateSpaceParams{Slug: "bunny-ws", Name: "Bunny Workspace"})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+	it, err := st.CreateItem(ctx, CreateItemParams{SpaceID: sp.ID, Title: "Adaptive WS", Status: ItemStatusWorking})
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Invalid workspace_mode rejected.
+	if _, err := st.CreateDispatch(ctx, CreateDispatchParams{
+		ItemID:        it.ID,
+		SpaceID:       sp.ID,
+		Role:          DispatchRoleWorker,
+		Model:         "gemini-4-neon",
+		ThoughtLevel:  ThoughtLevelMedium,
+		Mode:          DispatchModeAuto,
+		RepoPath:      "/repo/a",
+		WorkspaceMode: "invalid-mode",
+		Goal:          "g",
+		DoneWhen:      "d",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid workspace_mode err = %v, want ErrInvalidInput", err)
+	}
+
+	// Worker 1 in repo A (auto) -> resolves to direct when running alone.
+	w1, err := st.CreateDispatch(ctx, CreateDispatchParams{
+		ItemID:          it.ID,
+		SpaceID:         sp.ID,
+		Role:            DispatchRoleWorker,
+		Model:           "gemini-4-neon",
+		ThoughtLevel:    ThoughtLevelMedium,
+		Mode:            DispatchModeAuto,
+		RepoPath:        "/repo/a/",
+		State:           DispatchStateRunning,
+		WorkspaceMode:   WorkspaceModeAuto,
+		VerbatimRequest: "Please fix login timeout without changing token format.",
+		Goal:            "Fix login timeout",
+		DoneWhen:        "Tests pass",
+	})
+	if err != nil {
+		t.Fatalf("CreateDispatch w1: %v", err)
+	}
+	mode1, err := st.ResolveWorkerWorkspaceMode(ctx, w1.ID, w1.WorkspaceMode, w1.RepoPath)
+	if err != nil || mode1 != WorkspaceModeDirect {
+		t.Fatalf("w1 ResolveWorkerWorkspaceMode = %q (err=%v), want direct", mode1, err)
+	}
+
+	// Worker 2 in same repo A (normalized path without trailing slash) -> auto resolves to worktree!
+	w2, err := st.CreateDispatch(ctx, CreateDispatchParams{
+		ItemID:       it.ID,
+		SpaceID:      sp.ID,
+		Role:         DispatchRoleWorker,
+		Model:        "gemini-4-neon",
+		ThoughtLevel: ThoughtLevelMedium,
+		Mode:         DispatchModeAuto,
+		RepoPath:     "/repo/a",
+		State:        DispatchStateRunning,
+		Goal:         "Second concurrent task",
+		DoneWhen:     "Tests pass",
+	})
+	if err != nil {
+		t.Fatalf("CreateDispatch w2: %v", err)
+	}
+	mode2, err := st.ResolveWorkerWorkspaceMode(ctx, w2.ID, WorkspaceModeAuto, w2.RepoPath)
+	if err != nil || mode2 != WorkspaceModeWorktree {
+		t.Fatalf("w2 ResolveWorkerWorkspaceMode = %q (err=%v), want worktree", mode2, err)
+	}
+
+	// Worker 3 in different repo B -> auto resolves to direct!
+	w3, err := st.CreateDispatch(ctx, CreateDispatchParams{
+		ItemID:       it.ID,
+		SpaceID:      sp.ID,
+		Role:         DispatchRoleWorker,
+		Model:        "gemini-4-neon",
+		ThoughtLevel: ThoughtLevelMedium,
+		Mode:         DispatchModeAuto,
+		RepoPath:     "/repo/b",
+		State:        DispatchStateRunning,
+		Goal:         "Other repo task",
+		DoneWhen:     "Tests pass",
+	})
+	if err != nil {
+		t.Fatalf("CreateDispatch w3: %v", err)
+	}
+	mode3, err := st.ResolveWorkerWorkspaceMode(ctx, w3.ID, WorkspaceModeAuto, w3.RepoPath)
+	if err != nil || mode3 != WorkspaceModeDirect {
+		t.Fatalf("w3 ResolveWorkerWorkspaceMode = %q (err=%v), want direct", mode3, err)
+	}
+
+	// MachineCheckJSON persisted via CompleteDispatch and inherited by CreateReviewDispatch along with VerbatimRequest.
+	mcJSON := `{"passed":true,"checked_files":2,"summary":"PASS (2 files)"}`
+	w1Done, err := st.CompleteDispatch(ctx, CompleteDispatchParams{
+		DispatchID:       w1.ID,
+		State:            DispatchStateDone,
+		FinalSummary:     "done",
+		MachineCheckJSON: mcJSON,
+	})
+	if err != nil {
+		t.Fatalf("CompleteDispatch w1: %v", err)
+	}
+	if w1Done.MachineCheckJSON != mcJSON || w1Done.WorkspaceMode != WorkspaceModeDirect || w1Done.VerbatimRequest != "Please fix login timeout without changing token format." {
+		t.Fatalf("unexpected w1Done fields: %+v", w1Done)
+	}
+
+	rev, _, err := st.CreateReviewDispatch(ctx, CreateReviewDispatchParams{
+		ReviewOfID:   w1.ID,
+		Model:        "gemini-helium",
+		ThoughtLevel: ThoughtLevelLow,
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewDispatch: %v", err)
+	}
+	if rev.VerbatimRequest != w1Done.VerbatimRequest || rev.MachineCheckJSON != mcJSON || rev.WorkspaceMode != WorkspaceModeDirect {
+		t.Fatalf("reviewer did not inherit verbatim/machine_check/workspace_mode: %+v", rev)
 	}
 }

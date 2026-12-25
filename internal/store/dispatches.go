@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -99,8 +100,59 @@ func (v DispatchVerdict) Valid() bool {
 	return v == DispatchVerdictPass || v == DispatchVerdictRework || v == DispatchVerdictBlocked
 }
 
+// Workspace execution modes for dispatches.
+const (
+	WorkspaceModeAuto     = "auto"
+	WorkspaceModeDirect   = "direct"
+	WorkspaceModeWorktree = "worktree"
+)
+
+// ValidWorkspaceMode reports whether mode is one of auto, direct, or worktree.
+func ValidWorkspaceMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case WorkspaceModeAuto, WorkspaceModeDirect, WorkspaceModeWorktree:
+		return true
+	default:
+		return false
+	}
+}
+
 // Dispatch corresponds to the `dispatches` table.
 type Dispatch struct {
+	ID               string
+	ItemID           string
+	SpaceID          string
+	Role             DispatchRole
+	ReviewOfID       string
+	Harness          string
+	Model            string
+	ThoughtLevel     ThoughtLevel
+	Mode             DispatchMode
+	ConversationID   string
+	RepoPath         string
+	WorktreePath     string
+	BranchName       string
+	BaseRef          string
+	State            DispatchState
+	RexBlockID       string
+	Goal             string
+	DoneWhen         string
+	FinalSummary     string
+	FinalReportPath  string
+	Verdict          DispatchVerdict
+	TriageAttempts   int
+	AutoReview       bool
+	DiffStat         string
+	ChangedFiles     int
+	WorkspaceMode    string
+	VerbatimRequest  string
+	MachineCheckJSON string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+// CreateDispatchParams configures creation of a dispatch row.
+type CreateDispatchParams struct {
 	ID              string
 	ItemID          string
 	SpaceID         string
@@ -116,36 +168,11 @@ type Dispatch struct {
 	BranchName      string
 	BaseRef         string
 	State           DispatchState
-	RexBlockID      string
+	AutoReview      *bool
+	WorkspaceMode   string
+	VerbatimRequest string
 	Goal            string
 	DoneWhen        string
-	FinalSummary    string
-	FinalReportPath string
-	Verdict         DispatchVerdict
-	TriageAttempts  int
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-}
-
-// CreateDispatchParams configures creation of a dispatch row.
-type CreateDispatchParams struct {
-	ID             string
-	ItemID         string
-	SpaceID        string
-	Role           DispatchRole
-	ReviewOfID     string
-	Harness        string
-	Model          string
-	ThoughtLevel   ThoughtLevel
-	Mode           DispatchMode
-	ConversationID string
-	RepoPath       string
-	WorktreePath   string
-	BranchName     string
-	BaseRef        string
-	State          DispatchState
-	Goal           string
-	DoneWhen       string
 }
 
 // CreateReviewDispatchParams atomically creates an independent review dispatch
@@ -164,21 +191,27 @@ type CreateReviewDispatchParams struct {
 
 // UpdateDispatchSessionParams updates runtime handles/worktree metadata.
 type UpdateDispatchSessionParams struct {
-	DispatchID     string
-	ConversationID *string
-	RepoPath       *string
-	WorktreePath   *string
-	BranchName     *string
-	BaseRef        *string
-	RexBlockID     *string
+	DispatchID       string
+	ConversationID   *string
+	RepoPath         *string
+	WorktreePath     *string
+	BranchName       *string
+	BaseRef          *string
+	RexBlockID       *string
+	WorkspaceMode    *string
+	MachineCheckJSON *string
 }
 
 // CompleteDispatchParams records terminal completion of a dispatch.
 type CompleteDispatchParams struct {
-	DispatchID      string
-	State           DispatchState // done | failed | canceled
-	FinalSummary    string
-	FinalReportPath string
+	DispatchID       string
+	State            DispatchState // done | failed | canceled
+	FinalSummary     string
+	FinalReportPath  string
+	DiffStat         string
+	ChangedFiles     int
+	MachineCheckJSON string
+	ResetDelivery    bool // when true, overwrite diff_stat, changed_files, and machine_check_json even if empty/zero
 }
 
 // ClaimReviewVerdictParams records a reviewer verdict and unlocks the item.
@@ -257,6 +290,19 @@ func (s *Store) CreateDispatch(ctx context.Context, p CreateDispatchParams) (*Di
 		convNull = sql.NullString{String: strings.TrimSpace(p.ConversationID), Valid: true}
 	}
 
+	autoReview := true
+	if p.AutoReview != nil {
+		autoReview = *p.AutoReview
+	}
+	wsMode := strings.ToLower(strings.TrimSpace(p.WorkspaceMode))
+	if wsMode == "" {
+		wsMode = WorkspaceModeAuto
+	}
+	if !ValidWorkspaceMode(wsMode) {
+		return nil, fmt.Errorf("%w: invalid workspace_mode %q", ErrInvalidInput, p.WorkspaceMode)
+	}
+	verbatimReq := strings.TrimSpace(p.VerbatimRequest)
+
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		curItem, err := getItemTx(ctx, tx, p.ItemID)
 		if err != nil {
@@ -280,11 +326,13 @@ func (s *Store) CreateDispatch(ctx context.Context, p CreateDispatchParams) (*Di
 				id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 				mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 				state, rex_block_id, goal, done_when, final_summary, final_report_path,
-				verdict, triage_attempts, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, ?, ?)`,
+				verdict, triage_attempts, auto_review, diff_stat, changed_files,
+				workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, ?, '', 0, ?, ?, '', ?, ?)`,
 			id, p.ItemID, p.SpaceID, string(p.Role), reviewOfNull, harness, p.Model,
 			string(p.ThoughtLevel), string(p.Mode), convNull, p.RepoPath, p.WorktreePath,
-			p.BranchName, p.BaseRef, string(state), p.Goal, p.DoneWhen, nowStr, nowStr,
+			p.BranchName, p.BaseRef, string(state), p.Goal, p.DoneWhen, boolToInt(autoReview),
+			wsMode, verbatimReq, nowStr, nowStr,
 		)
 		if execErr != nil {
 			if isUniqueConstraintErr(execErr) {
@@ -302,25 +350,28 @@ func (s *Store) CreateDispatch(ctx context.Context, p CreateDispatchParams) (*Di
 	}
 
 	return &Dispatch{
-		ID:             id,
-		ItemID:         p.ItemID,
-		SpaceID:        p.SpaceID,
-		Role:           p.Role,
-		ReviewOfID:     reviewOf,
-		Harness:        harness,
-		Model:          p.Model,
-		ThoughtLevel:   p.ThoughtLevel,
-		Mode:           p.Mode,
-		ConversationID: strings.TrimSpace(p.ConversationID),
-		RepoPath:       p.RepoPath,
-		WorktreePath:   p.WorktreePath,
-		BranchName:     p.BranchName,
-		BaseRef:        p.BaseRef,
-		State:          state,
-		Goal:           p.Goal,
-		DoneWhen:       p.DoneWhen,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:              id,
+		ItemID:          p.ItemID,
+		SpaceID:         p.SpaceID,
+		Role:            p.Role,
+		ReviewOfID:      reviewOf,
+		Harness:         harness,
+		Model:           p.Model,
+		ThoughtLevel:    p.ThoughtLevel,
+		Mode:            p.Mode,
+		ConversationID:  strings.TrimSpace(p.ConversationID),
+		RepoPath:        p.RepoPath,
+		WorktreePath:    p.WorktreePath,
+		BranchName:      p.BranchName,
+		BaseRef:         p.BaseRef,
+		State:           state,
+		AutoReview:      autoReview,
+		WorkspaceMode:   wsMode,
+		VerbatimRequest: verbatimReq,
+		Goal:            p.Goal,
+		DoneWhen:        p.DoneWhen,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}, nil
 }
 
@@ -405,17 +456,23 @@ func (s *Store) CreateReviewDispatch(ctx context.Context, p CreateReviewDispatch
 			doneWhen = orig.DoneWhen
 		}
 
+		wsMode := orig.WorkspaceMode
+		if !ValidWorkspaceMode(wsMode) {
+			wsMode = WorkspaceModeAuto
+		}
 		_, execErr := tx.ExecContext(ctx, `
 			INSERT INTO dispatches (
 				id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 				mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 				state, rex_block_id, goal, done_when, final_summary, final_report_path,
-				verdict, triage_attempts, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, ?, ?)`,
+				verdict, triage_attempts, workspace_mode, verbatim_request, machine_check_json,
+				created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, ?, ?, ?, ?, ?)`,
 			id, orig.ItemID, orig.SpaceID, string(DispatchRoleReviewer), orig.ID, orig.Harness,
 			p.Model, string(p.ThoughtLevel), string(mode),
 			orig.RepoPath, orig.WorktreePath, orig.BranchName, orig.BaseRef,
-			string(DispatchStateQueued), goal, doneWhen, nowStr, nowStr,
+			string(DispatchStateQueued), goal, doneWhen,
+			wsMode, orig.VerbatimRequest, orig.MachineCheckJSON, nowStr, nowStr,
 		)
 		if execErr != nil {
 			if isUniqueConstraintErr(execErr) {
@@ -618,7 +675,8 @@ func (s *Store) GetDispatch(ctx context.Context, id string) (*Dispatch, error) {
 		SELECT id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 		       mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 		       state, rex_block_id, goal, done_when, final_summary, final_report_path,
-		       verdict, triage_attempts, created_at, updated_at
+		       verdict, triage_attempts, auto_review, diff_stat, changed_files,
+		       workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
 		FROM dispatches WHERE id = ?`, id)
 	d, err := scanDispatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -668,7 +726,8 @@ func (s *Store) ListDispatches(ctx context.Context, f ListDispatchesFilter) ([]D
 		SELECT id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 		       mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 		       state, rex_block_id, goal, done_when, final_summary, final_report_path,
-		       verdict, triage_attempts, created_at, updated_at
+		       verdict, triage_attempts, auto_review, diff_stat, changed_files,
+		       workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
 		FROM dispatches`
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
@@ -755,6 +814,16 @@ func (s *Store) UpdateDispatchSession(ctx context.Context, p UpdateDispatchSessi
 		if p.RexBlockID != nil {
 			next.RexBlockID = *p.RexBlockID
 		}
+		if p.WorkspaceMode != nil {
+			wsMode := strings.ToLower(strings.TrimSpace(*p.WorkspaceMode))
+			if !ValidWorkspaceMode(wsMode) {
+				return fmt.Errorf("%w: invalid workspace_mode %q", ErrInvalidInput, *p.WorkspaceMode)
+			}
+			next.WorkspaceMode = wsMode
+		}
+		if p.MachineCheckJSON != nil {
+			next.MachineCheckJSON = *p.MachineCheckJSON
+		}
 
 		var convNull sql.NullString
 		if next.ConversationID != "" {
@@ -763,10 +832,12 @@ func (s *Store) UpdateDispatchSession(ctx context.Context, p UpdateDispatchSessi
 		_, execErr := tx.ExecContext(ctx, `
 			UPDATE dispatches
 			SET conversation_id = ?, repo_path = ?, worktree_path = ?,
-			    branch_name = ?, base_ref = ?, rex_block_id = ?, updated_at = ?
+			    branch_name = ?, base_ref = ?, rex_block_id = ?,
+			    workspace_mode = ?, machine_check_json = ?, updated_at = ?
 			WHERE id = ?`,
 			convNull, next.RepoPath, next.WorktreePath,
-			next.BranchName, next.BaseRef, next.RexBlockID, nowStr, p.DispatchID,
+			next.BranchName, next.BaseRef, next.RexBlockID,
+			next.WorkspaceMode, next.MachineCheckJSON, nowStr, p.DispatchID,
 		)
 		if execErr != nil {
 			return fmt.Errorf("store: update dispatch session: %w", execErr)
@@ -820,11 +891,20 @@ func (s *Store) CompleteDispatch(ctx context.Context, p CompleteDispatchParams) 
 
 	var updated *Dispatch
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		resetFlag := boolToInt(p.ResetDelivery)
 		res, execErr := tx.ExecContext(ctx, `
 			UPDATE dispatches
-			SET state = ?, final_summary = ?, final_report_path = ?, updated_at = ?
+			SET state = ?, final_summary = ?, final_report_path = ?,
+			    diff_stat = CASE WHEN ? = 1 OR ? != '' THEN ? ELSE diff_stat END,
+			    changed_files = CASE WHEN ? = 1 OR ? > 0 THEN ? ELSE changed_files END,
+			    machine_check_json = CASE WHEN ? = 1 OR ? != '' THEN ? ELSE machine_check_json END,
+			    updated_at = ?
 			WHERE id = ?`,
-			string(p.State), summary, p.FinalReportPath, nowStr, p.DispatchID,
+			string(p.State), summary, p.FinalReportPath,
+			resetFlag, p.DiffStat, p.DiffStat,
+			resetFlag, p.ChangedFiles, p.ChangedFiles,
+			resetFlag, p.MachineCheckJSON, p.MachineCheckJSON,
+			nowStr, p.DispatchID,
 		)
 		if execErr != nil {
 			return fmt.Errorf("store: complete dispatch: %w", execErr)
@@ -844,10 +924,12 @@ func (s *Store) CompleteDispatch(ctx context.Context, p CompleteDispatchParams) 
 }
 
 // CountActiveDispatches returns the number of dispatches currently occupying
-// active concurrency slots (running, blocked_perm, or handed_to_human).
+// active execution slots (running or handed_to_human).
+// Dispatches waiting on human permissions (blocked_perm) release their slot so
+// queued workers can keep executing without head-of-line blocking (Bunny §4.1).
 // Optional role filters restrict the count to matching roles.
 func (s *Store) CountActiveDispatches(ctx context.Context, roles ...DispatchRole) (int, error) {
-	query := `SELECT COUNT(*) FROM dispatches WHERE state IN ('running', 'blocked_perm', 'handed_to_human')`
+	query := `SELECT COUNT(*) FROM dispatches WHERE state IN ('running', 'handed_to_human')`
 	var args []any
 	if len(roles) > 0 {
 		ph := make([]string, len(roles))
@@ -873,7 +955,7 @@ func (s *Store) CountActiveWorktreeDispatches(ctx context.Context) (int, error) 
 	var count int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM dispatches
-		WHERE worktree_path != '' AND state IN ('running', 'blocked_perm', 'handed_to_human')`,
+		WHERE worktree_path != '' AND state IN ('running', 'handed_to_human')`,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("store: count active worktree dispatches: %w", err)
@@ -881,8 +963,180 @@ func (s *Store) CountActiveWorktreeDispatches(ctx context.Context) (int, error) 
 	return count, nil
 }
 
-// AcquireDispatchSlot atomically checks whether active dispatches are below
-// maxSlots and, if so, transitions dispatchID from `queued` to `running`.
+// ResolveWorkerWorkspaceMode atomically decides and persists whether a worker
+// dispatch should run in "direct" or "worktree" mode.
+// When requestedMode is "auto" (or empty), it checks inside a serialized SQLite
+// write transaction whether any other active/paused write worker
+// (running, handed_to_human, or blocked_perm) is already attached to the same
+// normalized repoPath. If none exists, it selects "direct"; otherwise it selects
+// "worktree" so concurrent write workers on the same repo never collide.
+func (s *Store) ResolveWorkerWorkspaceMode(ctx context.Context, dispatchID, requestedMode, repoPath string) (string, error) {
+	if strings.TrimSpace(dispatchID) == "" {
+		return "", fmt.Errorf("%w: dispatch_id is required", ErrInvalidInput)
+	}
+	req := strings.ToLower(strings.TrimSpace(requestedMode))
+	if req == "" {
+		req = WorkspaceModeAuto
+	}
+	if !ValidWorkspaceMode(req) {
+		return "", fmt.Errorf("%w: invalid workspace_mode %q", ErrInvalidInput, requestedMode)
+	}
+
+	nowStr := formatTime(nowUTC())
+	var resolved string
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		cur, err := getDispatchTx(ctx, tx, dispatchID)
+		if err != nil {
+			return err
+		}
+		targetRepo := strings.TrimSpace(repoPath)
+		if targetRepo == "" {
+			targetRepo = strings.TrimSpace(cur.RepoPath)
+		}
+		normTarget := ""
+		if targetRepo != "" {
+			normTarget = filepath.Clean(targetRepo)
+		}
+
+		switch req {
+		case WorkspaceModeDirect:
+			resolved = WorkspaceModeDirect
+		case WorkspaceModeWorktree:
+			resolved = WorkspaceModeWorktree
+		default:
+			resolved = WorkspaceModeDirect
+			if normTarget != "" {
+				rows, qErr := tx.QueryContext(ctx, `
+					SELECT repo_path FROM dispatches
+					WHERE id != ? AND role = ? AND state IN ('running', 'handed_to_human', 'blocked_perm')`,
+					dispatchID, string(DispatchRoleWorker),
+				)
+				if qErr != nil {
+					return fmt.Errorf("store: check active repo workers: %w", qErr)
+				}
+				var conflict bool
+				for rows.Next() {
+					var otherRepo string
+					if sErr := rows.Scan(&otherRepo); sErr != nil {
+						_ = rows.Close()
+						return fmt.Errorf("store: scan repo_path: %w", sErr)
+					}
+					otherRepo = strings.TrimSpace(otherRepo)
+					if otherRepo != "" && filepath.Clean(otherRepo) == normTarget {
+						conflict = true
+						break
+					}
+				}
+				if rErr := rows.Err(); rErr != nil {
+					_ = rows.Close()
+					return fmt.Errorf("store: iterate repo workers: %w", rErr)
+				}
+				_ = rows.Close()
+				if conflict {
+					resolved = WorkspaceModeWorktree
+				}
+			}
+		}
+
+		if _, execErr := tx.ExecContext(ctx, `
+			UPDATE dispatches SET workspace_mode = ?, updated_at = ? WHERE id = ?`,
+			resolved, nowStr, dispatchID,
+		); execErr != nil {
+			return fmt.Errorf("store: persist resolved workspace_mode: %w", execErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// RoleWeight returns the weighted concurrency pool cost of a dispatch role:
+// readonly = 1, reviewer = 1, worker = 2.
+func RoleWeight(role DispatchRole) int {
+	switch role {
+	case DispatchRoleReadonly, DispatchRoleReviewer:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// ActiveDispatchWeight returns the total concurrency weight currently occupied
+// by active execution dispatches (running or handed_to_human).
+// Dispatches in blocked_perm return their weight so queued dispatches can run.
+func (s *Store) ActiveDispatchWeight(ctx context.Context) (int, error) {
+	var weight int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(CASE role WHEN 'readonly' THEN 1 WHEN 'reviewer' THEN 1 ELSE 2 END), 0)
+		FROM dispatches
+		WHERE state IN ('running', 'handed_to_human')`,
+	).Scan(&weight)
+	if err != nil {
+		return 0, fmt.Errorf("store: sum active dispatch weight: %w", err)
+	}
+	return weight, nil
+}
+
+// AcquireDispatchSlotWeight atomically checks whether active execution weight
+// plus the dispatch's role weight fits within maxWeight and, if so, transitions
+// dispatchID from `queued` to `running`.
+func (s *Store) AcquireDispatchSlotWeight(ctx context.Context, dispatchID string, maxWeight int) (bool, error) {
+	if strings.TrimSpace(dispatchID) == "" || maxWeight < 1 {
+		return false, fmt.Errorf("%w: dispatchID and maxWeight >= 1 are required", ErrInvalidInput)
+	}
+	nowStr := formatTime(nowUTC())
+	var acquired bool
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			curState string
+			curRole  string
+		)
+		checkErr := tx.QueryRowContext(ctx, `SELECT state, role FROM dispatches WHERE id = ?`, dispatchID).Scan(&curState, &curRole)
+		if errors.Is(checkErr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: dispatch %s", ErrNotFound, dispatchID)
+		}
+		if checkErr != nil {
+			return fmt.Errorf("store: check dispatch state/role: %w", checkErr)
+		}
+		if DispatchState(curState) != DispatchStateQueued {
+			acquired = false
+			return nil
+		}
+
+		needWeight := RoleWeight(DispatchRole(curRole))
+		var usedWeight int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(CASE role WHEN 'readonly' THEN 1 WHEN 'reviewer' THEN 1 ELSE 2 END), 0)
+			FROM dispatches
+			WHERE state IN ('running', 'handed_to_human')`,
+		).Scan(&usedWeight); err != nil {
+			return fmt.Errorf("store: sum active weight: %w", err)
+		}
+		if usedWeight+needWeight > maxWeight {
+			acquired = false
+			return nil
+		}
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE dispatches SET state = ?, updated_at = ?
+			WHERE id = ? AND state = ?`,
+			string(DispatchStateRunning), nowStr, dispatchID, string(DispatchStateQueued),
+		)
+		if err != nil {
+			return fmt.Errorf("store: promote queued dispatch (weighted): %w", err)
+		}
+		n, _ := res.RowsAffected()
+		acquired = n > 0
+		return nil
+	})
+	return acquired, err
+}
+
+// AcquireDispatchSlot atomically checks whether active execution dispatches
+// (running or handed_to_human) are below maxSlots and, if so, transitions
+// dispatchID from `queued` to `running`.
 // Returns acquired=false (nil error) when slots are full or the dispatch is no
 // longer queued.
 func (s *Store) AcquireDispatchSlot(ctx context.Context, dispatchID string, maxSlots int) (bool, error) {
@@ -908,7 +1162,7 @@ func (s *Store) AcquireDispatchSlot(ctx context.Context, dispatchID string, maxS
 		var active int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM dispatches
-			WHERE state IN ('running', 'blocked_perm', 'handed_to_human')`,
+			WHERE state IN ('running', 'handed_to_human')`,
 		).Scan(&active); err != nil {
 			return fmt.Errorf("store: count active slots: %w", err)
 		}
@@ -937,7 +1191,8 @@ func getDispatchTx(ctx context.Context, tx *sql.Tx, id string) (*Dispatch, error
 		SELECT id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 		       mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 		       state, rex_block_id, goal, done_when, final_summary, final_report_path,
-		       verdict, triage_attempts, created_at, updated_at
+		       verdict, triage_attempts, auto_review, diff_stat, changed_files,
+		       workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
 		FROM dispatches WHERE id = ?`, id)
 	d, err := scanDispatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -956,6 +1211,7 @@ func scanDispatch(r rowScanner) (*Dispatch, error) {
 		convID       sql.NullString
 		state        string
 		verdict      sql.NullString
+		autoReview   int
 		createdStr   string
 		updatedStr   string
 	)
@@ -964,10 +1220,15 @@ func scanDispatch(r rowScanner) (*Dispatch, error) {
 		&thoughtLevel, &mode, &convID, &d.RepoPath, &d.WorktreePath,
 		&d.BranchName, &d.BaseRef, &state, &d.RexBlockID, &d.Goal, &d.DoneWhen,
 		&d.FinalSummary, &d.FinalReportPath, &verdict, &d.TriageAttempts,
-		&createdStr, &updatedStr,
+		&autoReview, &d.DiffStat, &d.ChangedFiles,
+		&d.WorkspaceMode, &d.VerbatimRequest, &d.MachineCheckJSON, &createdStr, &updatedStr,
 	); err != nil {
 		return nil, err
 	}
+	if d.WorkspaceMode == "" {
+		d.WorkspaceMode = WorkspaceModeAuto
+	}
+	d.AutoReview = autoReview != 0
 	d.Role = DispatchRole(role)
 	if reviewOf.Valid {
 		d.ReviewOfID = reviewOf.String

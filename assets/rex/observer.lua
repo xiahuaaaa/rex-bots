@@ -23,6 +23,13 @@ local function ensure_attached(session_id)
   return true
 end
 
+local function non_empty_list(t)
+  if t == nil or #t == 0 then
+    return nil
+  end
+  return t
+end
+
 local function emit(payload)
   payload.v = SCHEMA_VERSION
   if payload.ts == nil then
@@ -154,9 +161,9 @@ local function reconcile_session(session_id, revision, client_id)
     session_id = session_id,
     revision = revision,
     client_id = client_id,
-    added = added,
-    removed = removed,
-    detached = detached,
+    added = non_empty_list(added),
+    removed = non_empty_list(removed),
+    detached = non_empty_list(detached),
     placed_block_ids = placed_ids,
   })
 end
@@ -203,10 +210,10 @@ local function emit_bootstrap_snapshot()
 
   emit({
     event = "snapshot",
-    sessions = sessions,
+    sessions = non_empty_list(sessions),
     blocks = blocks_by_session,
     statuses = statuses,
-    clients = clients_res.clients or {},
+    clients = non_empty_list(clients_res.clients),
   })
 end
 
@@ -228,7 +235,7 @@ rex.on("terminal.program_status_removed", function(ctx, ev)
     event = "program_status_removed",
     session_id = ev.session_id or ctx.session_id,
     block_id = ev.block_id or ctx.block_id,
-    ids = ev.ids or {},
+    ids = non_empty_list(ev.ids),
     reason = ev.reason or "",
   })
 end)
@@ -261,7 +268,7 @@ rex.on("session_created", function(_, ev)
     event = "session_created",
     session_id = sid,
     label = sess.label or "",
-    blocks = blist or {},
+    blocks = non_empty_list(blist),
   })
 end)
 

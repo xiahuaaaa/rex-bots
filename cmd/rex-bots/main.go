@@ -30,6 +30,7 @@ type app struct {
 	binaryPath       string
 	homeDir          string // Optional override for tests; defaults to config.Resolve().
 	socketPath       string // Optional explicit socket override.
+	agySummariesDB   string // Optional override for agy conversation_summaries.db path (tests).
 	autostart        bool   // Automatically start background daemon when needed (default true).
 	autostartTimeout time.Duration
 	downWaitTimeout  time.Duration
@@ -42,6 +43,7 @@ type app struct {
 	inspectPIDFn     inspectPIDFunc
 	signalPIDFn      signalPIDFunc
 	workspaceFn      ensureWorkspaceFunc
+	focusBlockFn     focusBlockFunc
 }
 
 func newDefaultApp() *app {
@@ -134,6 +136,8 @@ dispatch:
 		err = a.cmdReview(rest)
 	case "chief-ctl":
 		err = a.cmdChiefCtl(rest)
+	case "channel":
+		err = a.cmdChannel(rest)
 	case "daemon":
 		err = a.cmdDaemon(rest)
 	case "ui":
@@ -184,7 +188,8 @@ Commands:
   step-in     Close ACP handle and open interactive agy takeover pane in bots session
   hand-back   Return a human-taken-over dispatch back to daemon management
   review      Open leaf review or leaf plan for a dispatch/item
-  chief-ctl   Chief control plane CLI (space, state, item, dispatch)
+  chief-ctl   Chief control plane CLI (space, state, item, dispatch, watch, policy, cron, inbox, history)
+  channel     Inspect or diagnose attention channels (status|doctor|test)
   guard-hook  Deterministic PreToolUse hook evaluator (reads stdin, emits strict JSON)
   version     Print version
 `, appVersion)

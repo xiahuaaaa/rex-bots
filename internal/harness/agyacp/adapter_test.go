@@ -83,6 +83,7 @@ func TestHelperMockACPProcess(t *testing.T) {
 		seenAppend   string
 		seenMCPCount int
 		seenClose    bool
+		promptCalls  int
 		stateMu      sync.Mutex
 	)
 
@@ -240,6 +241,67 @@ func TestHelperMockACPProcess(t *testing.T) {
 								"usage": map[string]any{
 									"inputTokens": 100,
 									"totalTokens": 100,
+								},
+							},
+						})
+						return
+					}
+
+					if scenario == "max_tokens_once" || scenario == "max_tokens_twice" || scenario == "normal_end_turn" {
+						stateMu.Lock()
+						promptCalls++
+						callNum := promptCalls
+						stateMu.Unlock()
+
+						var pReq sessionPromptParams
+						_ = json.Unmarshal(msg.Params, &pReq)
+						promptText := ""
+						if len(pReq.Prompt) > 0 {
+							promptText = pReq.Prompt[0].Text
+						}
+
+						var chunkText, stopReason string
+						switch scenario {
+						case "normal_end_turn":
+							chunkText = fmt.Sprintf("done[%d]", callNum)
+							stopReason = "end_turn"
+						case "max_tokens_once":
+							if callNum == 1 {
+								chunkText = "part-one-"
+								stopReason = "max_tokens"
+							} else {
+								if !strings.Contains(promptText, "Continue from where you stopped") {
+									chunkText = "unexpected-prompt:" + promptText
+								} else {
+									chunkText = "part-two"
+								}
+								stopReason = "end_turn"
+							}
+						case "max_tokens_twice":
+							chunkText = fmt.Sprintf("trunc-%d|", callNum)
+							stopReason = "max_tokens"
+						}
+
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"method":  "session/update",
+							"params": map[string]any{
+								"sessionId": sid,
+								"update": map[string]any{
+									"sessionUpdate": "agent_message_chunk",
+									"content":       map[string]any{"type": "text", "text": chunkText},
+								},
+							},
+						})
+						send(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      reqID,
+							"result": map[string]any{
+								"stopReason": stopReason,
+								"usage": map[string]any{
+									"inputTokens":  10 * callNum,
+									"outputTokens": 20 * callNum,
+									"totalTokens":  30 * callNum,
 								},
 							},
 						})
@@ -813,4 +875,95 @@ func TestAgyAcpAdapter_CloseWhileBlockedOnPermission(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Prompt goroutine did not terminate after Close")
 	}
+}
+
+func TestAgyAcpAdapter_MaxTokensSingleAutoContinuation(t *testing.T) {
+	adapter := NewAdapter(AdapterConfig{
+		CommandFactory: mockCommandFactory("max_tokens"),
+	})
+
+	t.Run("continues_once_and_concatenates_output_and_usage", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		sess, err := adapter.StartSession(ctx, harness.SessionSpec{
+			CWD: t.TempDir(),
+			Env: []string{"GO_WANT_MOCK_ACP=1", "MOCK_ACP_SCENARIO=max_tokens_once"},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		defer sess.Close(context.Background())
+
+		res, err := sess.Prompt(ctx, "write long response")
+		if err != nil {
+			t.Fatalf("Prompt: %v", err)
+		}
+		if res.StopReason != "end_turn" {
+			t.Fatalf("StopReason = %q, want end_turn", res.StopReason)
+		}
+		if res.OutputText != "part-one-part-two" {
+			t.Fatalf("OutputText = %q, want %q", res.OutputText, "part-one-part-two")
+		}
+		if !res.ContinuedFromMaxTokens || res.ContinuationCount != 1 {
+			t.Fatalf("expected ContinuedFromMaxTokens=true ContinuationCount=1, got %+v", res)
+		}
+		// Usage should sum call 1 (10/20/30) + call 2 (20/40/60) = (30/60/90).
+		if res.Usage.InputTokens != 30 || res.Usage.OutputTokens != 60 || res.Usage.TotalTokens != 90 {
+			t.Fatalf("unexpected summed usage: %+v", res.Usage)
+		}
+	})
+
+	t.Run("bounded_at_one_continuation_when_still_truncated", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		sess, err := adapter.StartSession(ctx, harness.SessionSpec{
+			CWD: t.TempDir(),
+			Env: []string{"GO_WANT_MOCK_ACP=1", "MOCK_ACP_SCENARIO=max_tokens_twice"},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		defer sess.Close(context.Background())
+
+		res, err := sess.Prompt(ctx, "still truncated")
+		if err != nil {
+			t.Fatalf("Prompt: %v", err)
+		}
+		if res.StopReason != "max_tokens" {
+			t.Fatalf("StopReason = %q, want max_tokens", res.StopReason)
+		}
+		if res.OutputText != "trunc-1|trunc-2|" {
+			t.Fatalf("OutputText = %q, want %q (strictly 2 calls total)", res.OutputText, "trunc-1|trunc-2|")
+		}
+		if !res.ContinuedFromMaxTokens || res.ContinuationCount != 1 {
+			t.Fatalf("expected bounded ContinuationCount=1, got %+v", res)
+		}
+	})
+
+	t.Run("normal_end_turn_never_continues", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		sess, err := adapter.StartSession(ctx, harness.SessionSpec{
+			CWD: t.TempDir(),
+			Env: []string{"GO_WANT_MOCK_ACP=1", "MOCK_ACP_SCENARIO=normal_end_turn"},
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		defer sess.Close(context.Background())
+
+		res, err := sess.Prompt(ctx, "short reply")
+		if err != nil {
+			t.Fatalf("Prompt: %v", err)
+		}
+		if res.StopReason != "end_turn" || res.OutputText != "done[1]" {
+			t.Fatalf("unexpected normal result: %+v", res)
+		}
+		if res.ContinuedFromMaxTokens || res.ContinuationCount != 0 {
+			t.Fatalf("normal end_turn must not continue, got %+v", res)
+		}
+	})
 }

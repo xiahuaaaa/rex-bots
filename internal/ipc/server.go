@@ -497,6 +497,267 @@ func (s *Server) dispatch(ctx context.Context, cs *connState, method string, raw
 		res, err := s.service.Dashboard.DispatchOpenLeaf(ctx, p)
 		return res, MapError(err)
 
+	case MethodDispatchProgress:
+		if s.service.Dashboard == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[DispatchProgressParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Dashboard.DispatchProgress(ctx, p)
+		return res, MapError(err)
+
+	// --- P0 Delivery (merge / PR) ---
+	case MethodItemMerge:
+		if s.service.Delivery == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ItemMergeParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Delivery.ItemMerge(ctx, p)
+		return res, MapError(err)
+
+	case MethodItemCreatePR:
+		if s.service.Delivery == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ItemCreatePRParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Delivery.ItemCreatePR(ctx, p)
+		return res, MapError(err)
+
+	// --- P0 Chief Inbox ---
+	case MethodChiefInboxList:
+		if s.service.ChiefInbox == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ChiefInboxListParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.ChiefInbox.ChiefInboxList(ctx, p)
+		return res, MapError(err)
+
+	case MethodChiefInboxAck:
+		if s.service.ChiefInbox == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ChiefInboxAckParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.ChiefInbox.ChiefInboxAck(ctx, p)
+		return res, MapError(err)
+
+	case MethodChiefInboxWatermark:
+		if s.service.ChiefInbox == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ChiefInboxWatermarkParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.ChiefInbox.ChiefInboxWatermark(ctx, p)
+		return res, MapError(err)
+
+	case MethodChiefInboxDeadLetters:
+		if s.service.ChiefInbox == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ChiefInboxDeadLettersParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.ChiefInbox.ChiefInboxDeadLetters(ctx, p)
+		return res, MapError(err)
+
+	case MethodChiefInboxRequeue:
+		if s.service.ChiefInbox == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ChiefInboxRequeueParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.ChiefInbox.ChiefInboxRequeue(ctx, p)
+		return res, MapError(err)
+
+	// --- Transactional Outbox Sync ---
+	case MethodOutboxSince:
+		if s.service.Outbox == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[OutboxSinceParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Outbox.OutboxSince(ctx, p)
+		return res, MapError(err)
+
+	// --- Episodic Transcript Archive Search ---
+	case MethodHistorySearch:
+		if s.service.History == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[HistorySearchParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.History.HistorySearch(ctx, p)
+		return res, MapError(err)
+
+	// --- P1 External Watches ---
+	case MethodWatchAdd:
+		if s.service.Watches == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[WatchAddParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Watches.WatchAdd(ctx, p)
+		return res, MapError(err)
+
+	case MethodWatchList:
+		if s.service.Watches == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[WatchListParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Watches.WatchList(ctx, p)
+		return res, MapError(err)
+
+	case MethodWatchRemove:
+		if s.service.Watches == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[WatchRemoveParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Watches.WatchRemove(ctx, p)
+		return res, MapError(err)
+
+	case MethodWatchPoll:
+		if s.service.Watches == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[WatchPollParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Watches.WatchPoll(ctx, p)
+		return res, MapError(err)
+
+	// --- P2 Permission Policies ---
+	case MethodPolicyRuleList:
+		if s.service.Policy == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[PolicyRuleListParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Policy.PolicyRuleList(ctx, p)
+		return res, MapError(err)
+
+	case MethodPolicyRuleRevoke:
+		if s.service.Policy == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[PolicyRuleRevokeParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Policy.PolicyRuleRevoke(ctx, p)
+		return res, MapError(err)
+
+	case MethodSpaceSetPolicy:
+		if s.service.Policy == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[SpaceSetPolicyParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Policy.SpaceSetPolicy(ctx, p)
+		return res, MapError(err)
+
+	// --- P2/P3 Local Precheck Cron ---
+	case MethodCronAdd:
+		if s.service.Cron == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[CronAddParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Cron.CronAdd(ctx, p)
+		return res, MapError(err)
+
+	case MethodCronList:
+		if s.service.Cron == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[CronListParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Cron.CronList(ctx, p)
+		return res, MapError(err)
+
+	case MethodCronToggle:
+		if s.service.Cron == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[CronToggleParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Cron.CronToggle(ctx, p)
+		return res, MapError(err)
+
+	case MethodCronRunNow:
+		if s.service.Cron == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[CronRunNowParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Cron.CronRunNow(ctx, p)
+		return res, MapError(err)
+
+	// --- P3 Channel Status / Test ---
+	case MethodChannelStatus:
+		if s.service.Channels == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ChannelStatusParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Channels.ChannelStatus(ctx, p)
+		return res, MapError(err)
+
+	case MethodChannelTest:
+		if s.service.Channels == nil {
+			return nil, MapError(ErrNotImplemented)
+		}
+		p, rpcErr := decodeParams[ChannelTestParams](rawParams)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		res, err := s.service.Channels.ChannelTest(ctx, p)
+		return res, MapError(err)
+
 	// --- chief-ctl 1: space ---
 	case MethodSpaceCreate:
 		if s.service.Spaces == nil {

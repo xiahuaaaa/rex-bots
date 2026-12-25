@@ -112,6 +112,10 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)
 	}
+	if err := applyMigrations(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	// Ensure restrictive permissions on the database file and WAL/SHM companions if present.
 	for _, p := range []string{absPath, absPath + "-wal", absPath + "-shm"} {

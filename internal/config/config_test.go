@@ -297,3 +297,142 @@ func TestConcurrentInitAndAtomicWrite(t *testing.T) {
 		t.Fatalf("pid content = %q", string(raw))
 	}
 }
+
+func TestRuntimeConfigLoadSaveAndValidation(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "rexbots")
+	p, err := FromHome(home)
+	if err != nil {
+		t.Fatalf("FromHome: %v", err)
+	}
+	if p.ConfigJSON != filepath.Join(p.Home, "config.json") {
+		t.Fatalf("ConfigJSON = %q", p.ConfigJSON)
+	}
+
+	// Missing config.json returns clean defaults without error.
+	defCfg, err := p.LoadRuntimeConfig()
+	if err != nil {
+		t.Fatalf("LoadRuntimeConfig(missing): %v", err)
+	}
+	if !defCfg.Reviewer.Enabled || defCfg.Reviewer.Model != DefaultReviewerModel || defCfg.Reviewer.ThoughtLevel != DefaultReviewerThoughtLevel {
+		t.Fatalf("unexpected default reviewer config: %+v", defCfg.Reviewer)
+	}
+	if defCfg.IMessage.Enabled || defCfg.IMessage.SelfHandle != "" || defCfg.IMessage.IdleThresholdSec != 600 {
+		t.Fatalf("unexpected default imessage config: %+v", defCfg.IMessage)
+	}
+	if !defCfg.StitchLoop.Enabled || defCfg.StitchLoop.BaseURL != "http://127.0.0.1:18791" {
+		t.Fatalf("unexpected default stitch_loop config: %+v", defCfg.StitchLoop)
+	}
+	if defCfg.Quota.LowThresholdPct != 20 || defCfg.Quota.CheckIntervalSec != 120 || defCfg.Quota.CooldownSec != 300 {
+		t.Fatalf("unexpected default quota config: %+v", defCfg.Quota)
+	}
+	if defCfg.Workspace.DefaultMode != "auto" {
+		t.Fatalf("unexpected default workspace config: %+v", defCfg.Workspace)
+	}
+
+	// Invalid Quota threshold and Workspace mode must fail validation.
+	badQuota := defCfg
+	badQuota.Quota.LowThresholdPct = 100
+	if err := p.SaveRuntimeConfig(badQuota); err == nil {
+		t.Fatalf("expected error for quota.low_threshold_pct=100")
+	}
+	badQuotaNeg := defCfg
+	badQuotaNeg.Quota.LowThresholdPct = -5
+	if err := p.SaveRuntimeConfig(badQuotaNeg); err == nil {
+		t.Fatalf("expected error for negative quota.low_threshold_pct")
+	}
+	badWS := defCfg
+	badWS.Workspace.DefaultMode = "bogus"
+	if err := p.SaveRuntimeConfig(badWS); err == nil {
+		t.Fatalf("expected error for invalid workspace.default_mode")
+	}
+
+	// Enabling iMessage without SelfHandle must fail validation.
+	bad := defCfg
+	bad.IMessage.Enabled = true
+	if err := p.SaveRuntimeConfig(bad); err == nil {
+		t.Fatalf("expected error when imessage enabled without self_handle")
+	}
+
+	// Invalid StitchLoop BaseURL must fail validation.
+	badURL := defCfg
+	badURL.StitchLoop.BaseURL = "ftp://example.com"
+	if err := p.SaveRuntimeConfig(badURL); err == nil {
+		t.Fatalf("expected error for non-http stitch_loop.base_url")
+	}
+
+	// Valid save enforces 0600 permissions and preserves explicit false toggles on reload.
+	custom := DefaultRuntimeConfig()
+	custom.Reviewer.Enabled = false
+	custom.Reviewer.Model = "gemini-helium"
+	custom.Reviewer.ThoughtLevel = "medium"
+	custom.IMessage.Enabled = true
+	custom.IMessage.SelfHandle = "alice@example.com"
+	custom.IMessage.IdleThresholdSec = 900
+	custom.StitchLoop.Enabled = false
+	custom.StitchLoop.BaseURL = "http://127.0.0.1:19999/"
+	custom.Quota.LowThresholdPct = 15
+	custom.Quota.CheckIntervalSec = 60
+	custom.Quota.CooldownSec = 180
+	custom.Workspace.DefaultMode = "DIRECT"
+
+	if err := p.SaveRuntimeConfig(custom); err != nil {
+		t.Fatalf("SaveRuntimeConfig: %v", err)
+	}
+	info, err := os.Stat(p.ConfigJSON)
+	if err != nil {
+		t.Fatalf("stat config.json: %v", err)
+	}
+	if info.Mode().Perm() != FilePerm {
+		t.Fatalf("config.json perm = %o, want %o", info.Mode().Perm(), FilePerm)
+	}
+
+	loaded, err := p.LoadRuntimeConfig()
+	if err != nil {
+		t.Fatalf("LoadRuntimeConfig: %v", err)
+	}
+	if loaded.Reviewer.Enabled {
+		t.Fatalf("expected reviewer.enabled=false to persist")
+	}
+	if loaded.Reviewer.ThoughtLevel != "medium" {
+		t.Fatalf("thought_level = %q, want medium", loaded.Reviewer.ThoughtLevel)
+	}
+	if !loaded.IMessage.Enabled || loaded.IMessage.SelfHandle != "alice@example.com" || loaded.IMessage.IdleThresholdSec != 900 {
+		t.Fatalf("unexpected reloaded imessage config: %+v", loaded.IMessage)
+	}
+	if loaded.StitchLoop.Enabled || loaded.StitchLoop.BaseURL != "http://127.0.0.1:19999" {
+		t.Fatalf("unexpected reloaded stitch_loop config: %+v", loaded.StitchLoop)
+	}
+	if loaded.Quota.LowThresholdPct != 15 || loaded.Quota.CheckIntervalSec != 60 || loaded.Quota.CooldownSec != 180 {
+		t.Fatalf("unexpected reloaded quota config: %+v", loaded.Quota)
+	}
+	if loaded.Workspace.DefaultMode != "direct" {
+		t.Fatalf("unexpected reloaded workspace mode: %+v", loaded.Workspace)
+	}
+
+	// Symlink config.json must be refused on both read and write.
+	target := filepath.Join(t.TempDir(), "real.json")
+	if err := os.WriteFile(target, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.Symlink(target, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRuntimeConfig(symPath); err == nil {
+		t.Fatalf("expected symlink read error")
+	}
+	if err := SaveRuntimeConfig(symPath, DefaultRuntimeConfig()); err == nil {
+		t.Fatalf("expected symlink write error")
+	}
+
+	// Default chat.db resolution under isolated HOME.
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	chatDB, err := (IMessageConfig{}).ResolvedChatDBPath()
+	if err != nil {
+		t.Fatalf("ResolvedChatDBPath: %v", err)
+	}
+	if want := filepath.Join(fakeHome, "Library", "Messages", "chat.db"); chatDB != want {
+		t.Fatalf("chatDB = %q, want %q", chatDB, want)
+	}
+}

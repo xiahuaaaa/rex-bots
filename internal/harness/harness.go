@@ -96,11 +96,13 @@ type SessionUpdate struct {
 
 // TurnResult summarizes the completion of a single Prompt invocation.
 type TurnResult struct {
-	SessionID  string          `json:"sessionId"`
-	StopReason string          `json:"stopReason"`
-	Usage      Usage           `json:"usage"`
-	OutputText string          `json:"outputText,omitempty"`
-	Raw        json.RawMessage `json:"raw,omitempty"`
+	SessionID              string          `json:"sessionId"`
+	StopReason             string          `json:"stopReason"`
+	Usage                  Usage           `json:"usage"`
+	OutputText             string          `json:"outputText,omitempty"`
+	ContinuedFromMaxTokens bool            `json:"continuedFromMaxTokens,omitempty"`
+	ContinuationCount      int             `json:"continuationCount,omitempty"`
+	Raw                    json.RawMessage `json:"raw,omitempty"`
 }
 
 // PermissionHandler resolves a host-mediated permission request and returns the chosen optionId.

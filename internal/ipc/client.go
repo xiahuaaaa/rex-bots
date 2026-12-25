@@ -304,6 +304,181 @@ func (c *Client) DispatchOpenLeaf(ctx context.Context, p DispatchOpenLeafParams)
 	return &out, nil
 }
 
+func (c *Client) DispatchProgress(ctx context.Context, p DispatchProgressParams) (*DispatchProgressResult, error) {
+	var out DispatchProgressResult
+	if err := c.Call(ctx, MethodDispatchProgress, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ItemMerge(ctx context.Context, p ItemMergeParams) (*ItemMergeResult, error) {
+	var out ItemMergeResult
+	if err := c.Call(ctx, MethodItemMerge, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ItemCreatePR(ctx context.Context, p ItemCreatePRParams) (*ItemCreatePRResult, error) {
+	var out ItemCreatePRResult
+	if err := c.Call(ctx, MethodItemCreatePR, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ChiefInboxList(ctx context.Context, p ChiefInboxListParams) (*ChiefInboxListResult, error) {
+	var out ChiefInboxListResult
+	if err := c.Call(ctx, MethodChiefInboxList, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ChiefInboxAck(ctx context.Context, id string) error {
+	var out OKResult
+	return c.Call(ctx, MethodChiefInboxAck, ChiefInboxAckParams{ID: id}, &out)
+}
+
+func (c *Client) ChiefInboxWatermark(ctx context.Context, p ChiefInboxWatermarkParams) (*ChiefInboxWatermarkResult, error) {
+	var out ChiefInboxWatermarkResult
+	if err := c.Call(ctx, MethodChiefInboxWatermark, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ChiefInboxDeadLetters(ctx context.Context, p ChiefInboxDeadLettersParams) (*ChiefInboxListResult, error) {
+	var out ChiefInboxListResult
+	if err := c.Call(ctx, MethodChiefInboxDeadLetters, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ChiefInboxRequeue(ctx context.Context, id string) (*store.ChiefInboxEntry, error) {
+	var out store.ChiefInboxEntry
+	if err := c.Call(ctx, MethodChiefInboxRequeue, ChiefInboxRequeueParams{ID: id}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) OutboxSince(ctx context.Context, p OutboxSinceParams) (*OutboxSinceResult, error) {
+	var out OutboxSinceResult
+	if err := c.Call(ctx, MethodOutboxSince, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) HistorySearch(ctx context.Context, p HistorySearchParams) (*HistorySearchResult, error) {
+	var out HistorySearchResult
+	if err := c.Call(ctx, MethodHistorySearch, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) WatchAdd(ctx context.Context, p WatchAddParams) (*store.ExternalWatch, error) {
+	var out store.ExternalWatch
+	if err := c.Call(ctx, MethodWatchAdd, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) WatchList(ctx context.Context, p WatchListParams) (*WatchListResult, error) {
+	var out WatchListResult
+	if err := c.Call(ctx, MethodWatchList, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) WatchRemove(ctx context.Context, id string) error {
+	var out OKResult
+	return c.Call(ctx, MethodWatchRemove, WatchRemoveParams{ID: id}, &out)
+}
+
+func (c *Client) WatchPoll(ctx context.Context, p WatchPollParams) (*WatchPollResult, error) {
+	var out WatchPollResult
+	if err := c.Call(ctx, MethodWatchPoll, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) PolicyRuleList(ctx context.Context, p PolicyRuleListParams) (*PolicyRuleListResult, error) {
+	var out PolicyRuleListResult
+	if err := c.Call(ctx, MethodPolicyRuleList, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) PolicyRuleRevoke(ctx context.Context, id string) error {
+	var out OKResult
+	return c.Call(ctx, MethodPolicyRuleRevoke, PolicyRuleRevokeParams{ID: id}, &out)
+}
+
+func (c *Client) SpaceSetPolicy(ctx context.Context, p SpaceSetPolicyParams) (*store.Space, error) {
+	var out store.Space
+	if err := c.Call(ctx, MethodSpaceSetPolicy, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CronAdd(ctx context.Context, p CronAddParams) (*store.CronJob, error) {
+	var out store.CronJob
+	if err := c.Call(ctx, MethodCronAdd, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CronList(ctx context.Context, p CronListParams) (*CronListResult, error) {
+	var out CronListResult
+	if err := c.Call(ctx, MethodCronList, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CronToggle(ctx context.Context, p CronToggleParams) (*store.CronJob, error) {
+	var out store.CronJob
+	if err := c.Call(ctx, MethodCronToggle, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) CronRunNow(ctx context.Context, idOrName string) (*CronRunNowResult, error) {
+	var out CronRunNowResult
+	if err := c.Call(ctx, MethodCronRunNow, CronRunNowParams{IDOrName: idOrName}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ChannelStatus(ctx context.Context, p ChannelStatusParams) (*ChannelStatusResult, error) {
+	var out ChannelStatusResult
+	if err := c.Call(ctx, MethodChannelStatus, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) ChannelTest(ctx context.Context, p ChannelTestParams) (*ChannelTestResult, error) {
+	var out ChannelTestResult
+	if err := c.Call(ctx, MethodChannelTest, p, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *Client) SpaceCreate(ctx context.Context, p SpaceCreateParams) (*store.Space, error) {
 	var out store.Space
 	if err := c.Call(ctx, MethodSpaceCreate, p, &out); err != nil {

@@ -387,21 +387,28 @@ func TestPhase0_EndToEnd_FourAssertions(t *testing.T) {
 
 	var dispA, dispB store.Dispatch
 	env.mustCLIJSON(t, &dispA, "chief-ctl", "dispatch", "start",
-		"--item", itemA.ID, "--repo", env.RepoDir, "--role", "worker",
+		"--item", itemA.ID, "--repo", env.RepoDir, "--role", "worker", "--workspace", "worktree", "--no-review",
 		"--goal", "EDIT_ALPHA: update alpha.txt", "--done-when", "alpha.txt has alpha-v1", "--json")
 	env.mustCLIJSON(t, &dispB, "chief-ctl", "dispatch", "start",
-		"--item", itemB.ID, "--repo", env.RepoDir, "--role", "worker",
+		"--item", itemB.ID, "--repo", env.RepoDir, "--role", "worker", "--workspace", "worktree", "--no-review",
 		"--goal", "EDIT_BETA: update beta.txt", "--done-when", "beta.txt has beta-v1", "--json")
 
 	// Wait for Worker B to complete and Worker A to hit structured permission block within 2s.
 	var inbox inboxJSON
+	permIdx := -1
 	detectStart := time.Now()
 	waitForCondition(t, 2*time.Second, 30*time.Millisecond, "Worker A permission in rex-bots inbox --json", func() bool {
 		raw := env.mustCLI(t, "inbox", "--json")
 		if err := json.Unmarshal([]byte(raw), &inbox); err != nil {
 			return false
 		}
-		return len(inbox.Items) == 1 && inbox.Items[0].NeedsYouKind == "permission"
+		for i, it := range inbox.Items {
+			if it.ID == itemA.ID && it.NeedsYouKind == "permission" {
+				permIdx = i
+				return true
+			}
+		}
+		return false
 	})
 	detectElapsed := time.Since(detectStart)
 
@@ -422,7 +429,7 @@ func TestPhase0_EndToEnd_FourAssertions(t *testing.T) {
 	}
 
 	// === Assertion 2: Structured Needs You capture -> Inbox + L2 TUI + OSC 7501 (<2s, summary <=300) -> Approve (<3s) ===
-	nyItem := inbox.Items[0]
+	nyItem := inbox.Items[permIdx]
 	if nyItem.ID != itemA.ID || nyItem.ToolName != "run_command" || nyItem.ActiveDispatchID != dispA.ID {
 		t.Fatalf("Assertion 2 failed: unexpected inbox entry: %+v", nyItem)
 	}
@@ -556,4 +563,228 @@ func TestPhase0_EndToEnd_FourAssertions(t *testing.T) {
 
 	t.Logf("Default E2E PASS: parallel=2, interruptions=%d (<=3), tokens=%d, orphan_worktrees=0",
 		daily.HumanInterruptions, daily.TotalTokens)
+}
+
+// TestBunny5_EndToEnd_AutoWorkspaceDirectSafetyAndMachineCheck verifies Bunny
+// core optimizations end-to-end through the real compiled `rex-bots` binary,
+// IPC server, SQLite store, and a real temporary git repository:
+//  1. Default `--workspace auto`: first worker runs in `direct` mode; concurrent
+//     second worker on the same repo auto-switches to `worktree`;
+//  2. Main-repo anti-deletion invariant on item close for `direct` workers;
+//  3. `--user-request` verbatim fencing (`<user_request_verbatim>`) passed to Worker;
+//  4. Zero-token machine check triggers silent L1 rework on `TODO: implement`
+//     and passes cleanly once replaced with lowercase `placeholder` text.
+func TestBunny5_EndToEnd_AutoWorkspaceDirectSafetyAndMachineCheck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	env := newIsolatedEnv(t)
+	env.mustCLI(t, "init", "--json")
+
+	paths, err := config.FromHome(env.HomeDir)
+	if err != nil {
+		t.Fatalf("config.FromHome: %v", err)
+	}
+	st, err := store.Open(ctx, paths.StateDB)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mrex := &e2eMockRex{}
+	mh := &e2eMockHarness{}
+
+	directStarted := make(chan struct{})
+	releaseDirect := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(releaseDirect) })
+	var (
+		mu             sync.Mutex
+		directAttempts int
+		seenPrompts    []string
+	)
+
+	mh.promptFn = func(pctx context.Context, s *e2eMockSession, text string) (harness.TurnResult, error) {
+		mu.Lock()
+		seenPrompts = append(seenPrompts, text)
+		mu.Unlock()
+
+		if strings.Contains(text, "alpha.txt") {
+			mu.Lock()
+			directAttempts++
+			attempt := directAttempts
+			mu.Unlock()
+
+			if attempt == 1 {
+				close(directStarted)
+				select {
+				case <-releaseDirect:
+				case <-pctx.Done():
+					return harness.TurnResult{}, pctx.Err()
+				}
+				// Attempt 1 writes a hard placeholder stub -> machine_check must trigger silent L1 rework.
+				if err := os.WriteFile(filepath.Join(s.spec.CWD, "alpha.txt"), []byte("// TODO: implement real logic\n"), 0o644); err != nil {
+					return harness.TurnResult{}, err
+				}
+				return harness.TurnResult{
+					SessionID:  s.id,
+					StopReason: "end_turn",
+					OutputText: "initial draft written",
+					Usage:      harness.Usage{InputTokens: 500, OutputTokens: 50, TotalTokens: 550},
+				}, nil
+			}
+			// Attempt 2 (L1 rework) must carry both verbatim request and machine-check rework feedback.
+			if !strings.Contains(text, "<rework_feedback>") || !strings.Contains(text, "<user_request_verbatim>") {
+				return harness.TurnResult{}, fmt.Errorf("rework prompt missing expected fences: %s", text)
+			}
+			// Replace stub with real content containing lowercase "placeholder" (must NOT false-positive).
+			if err := os.WriteFile(filepath.Join(s.spec.CWD, "alpha.txt"), []byte("const placeholder = \"ready\";\n"), 0o644); err != nil {
+				return harness.TurnResult{}, err
+			}
+			return harness.TurnResult{
+				SessionID:  s.id,
+				StopReason: "end_turn",
+				OutputText: "replaced TODO stub cleanly",
+				Usage:      harness.Usage{InputTokens: 400, OutputTokens: 40, TotalTokens: 440},
+			}, nil
+		}
+
+		// Concurrent second worker on same repo must be running in an isolated worktree.
+		if err := os.WriteFile(filepath.Join(s.spec.CWD, "beta.txt"), []byte("beta-concurrent\n"), 0o644); err != nil {
+			return harness.TurnResult{}, err
+		}
+		return harness.TurnResult{
+			SessionID:  s.id,
+			StopReason: "end_turn",
+			OutputText: "beta updated in worktree",
+			Usage:      harness.Usage{InputTokens: 400, OutputTokens: 40, TotalTokens: 440},
+		}, nil
+	}
+
+	hub := ipc.NewEventHub(64)
+	orch, err := orchestrator.New(orchestrator.Config{
+		Paths:           paths,
+		Store:           st,
+		Worktrees:       worktree.NewManager(paths.Worktrees),
+		Harness:         mh,
+		Hub:             hub,
+		Rex:             mrex,
+		GuardBinaryPath: env.BinPath,
+		MaxSlots:        4,
+	})
+	if err != nil {
+		t.Fatalf("orchestrator.New: %v", err)
+	}
+	defer func() {
+		sc, c := context.WithTimeout(context.Background(), 3*time.Second)
+		defer c()
+		_ = orch.Shutdown(sc)
+	}()
+
+	srv, err := ipc.NewServer(env.SockPath, orch.IPCService(), hub)
+	if err != nil {
+		t.Fatalf("ipc.NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("ipc.Server.Start: %v", err)
+	}
+	defer func() {
+		sc, c := context.WithTimeout(context.Background(), 3*time.Second)
+		defer c()
+		_ = srv.Shutdown(sc)
+	}()
+
+	var sp store.Space
+	env.mustCLIJSON(t, &sp, "chief-ctl", "space", "create", "--slug", "bunny5-e2e", "--name", "Bunny5 E2E", "--repo", env.RepoDir, "--json")
+
+	var item1, item2 store.Item
+	env.mustCLIJSON(t, &item1, "chief-ctl", "item", "create", "--space", sp.ID, "--title", "Direct auto worker", "--json")
+	env.mustCLIJSON(t, &item2, "chief-ctl", "item", "create", "--space", sp.ID, "--title", "Concurrent auto worker", "--json")
+
+	// Start worker 1 with default workspace mode (auto) + explicit --user-request.
+	const verbatimReq = "Keep exact API contract and do NOT leave TODO stubs"
+	var disp1 store.Dispatch
+	env.mustCLIJSON(t, &disp1, "chief-ctl", "dispatch", "start",
+		"--item", item1.ID, "--repo", env.RepoDir, "--role", "worker", "--no-review",
+		"--user-request", verbatimReq,
+		"--goal", "DIRECT_TASK: implement alpha.txt", "--done-when", "alpha.txt implemented", "--json")
+
+	select {
+	case <-directStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker 1 did not start")
+	}
+
+	// Start concurrent worker 2 on the same repo with default workspace mode (auto) -> MUST switch to worktree.
+	var disp2 store.Dispatch
+	env.mustCLIJSON(t, &disp2, "chief-ctl", "dispatch", "start",
+		"--item", item2.ID, "--repo", env.RepoDir, "--role", "worker", "--no-review",
+		"--goal", "WT_TASK: implement beta.txt", "--done-when", "beta.txt implemented", "--json")
+
+	env.mustCLI(t, "chief-ctl", "dispatch", "wait", "--id", disp2.ID, "--timeout", "5s", "--json")
+	releaseOnce.Do(func() { close(releaseDirect) })
+
+	// Wait until worker 1 finishes both initial run AND zero-token machine-check L1 rework.
+	waitForCondition(t, 5*time.Second, 30*time.Millisecond, "direct worker completes L1 machine-check rework", func() bool {
+		mu.Lock()
+		att := directAttempts
+		mu.Unlock()
+		if att < 2 {
+			return false
+		}
+		var stRes ipc.DispatchStatusResult
+		raw, _, err := env.runCLI(t, "chief-ctl", "dispatch", "status", "--id", disp1.ID, "--json")
+		if err != nil || json.Unmarshal([]byte(raw), &stRes) != nil || len(stRes.Dispatches) == 0 {
+			return false
+		}
+		return stRes.Dispatches[0].State == store.DispatchStateDone
+	})
+
+	var st1, st2 ipc.DispatchStatusResult
+	env.mustCLIJSON(t, &st1, "chief-ctl", "dispatch", "status", "--id", disp1.ID, "--json")
+	env.mustCLIJSON(t, &st2, "chief-ctl", "dispatch", "status", "--id", disp2.ID, "--json")
+	d1, d2 := st1.Dispatches[0], st2.Dispatches[0]
+	if d1.WorkspaceMode != store.WorkspaceModeDirect || d1.WorktreePath != "" {
+		t.Fatalf("expected worker 1 in direct mode with empty WorktreePath, got mode=%q wt=%q", d1.WorkspaceMode, d1.WorktreePath)
+	}
+	if d2.WorkspaceMode != store.WorkspaceModeWorktree || d2.WorktreePath == "" {
+		t.Fatalf("expected concurrent worker 2 auto-switched to worktree, got mode=%q wt=%q", d2.WorkspaceMode, d2.WorktreePath)
+	}
+	if !strings.Contains(d1.MachineCheckJSON, `"passed":true`) || strings.Contains(d1.MachineCheckJSON, `"has_hard_placeholder":true`) {
+		t.Fatalf("expected final machine_check PASS without false positive on lowercase placeholder, got %s", d1.MachineCheckJSON)
+	}
+
+	// Verify verbatim user request fence was delivered to worker prompts.
+	mu.Lock()
+	foundVerbatim := false
+	for _, pr := range seenPrompts {
+		if strings.Contains(pr, "<user_request_verbatim>") && strings.Contains(pr, verbatimReq) {
+			foundVerbatim = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !foundVerbatim {
+		t.Fatalf("expected <user_request_verbatim> with verbatim request in worker prompts")
+	}
+
+	// Close both items: worktree of worker 2 is cleaned up, while main repo of direct worker 1 MUST NEVER be deleted!
+	var listRes ipc.ItemListResult
+	env.mustCLIJSON(t, &listRes, "chief-ctl", "item", "list", "--space", sp.ID, "--json")
+	for _, it := range listRes.Items {
+		if !it.Status.IsTerminal() {
+			env.mustCLI(t, "chief-ctl", "item", "close", "--item", it.ID, "--expected-version", fmt.Sprintf("%d", it.Version), "--json")
+		}
+	}
+	if info, err := os.Stat(env.RepoDir); err != nil || !info.IsDir() {
+		t.Fatalf("CRITICAL: main repo directory missing after closing direct item: err=%v", err)
+	}
+	alphaData, err := os.ReadFile(filepath.Join(env.RepoDir, "alpha.txt"))
+	if err != nil || !strings.Contains(string(alphaData), `placeholder = "ready"`) {
+		t.Fatalf("expected direct worker edits preserved in main repo alpha.txt, got %q (err=%v)", string(alphaData), err)
+	}
+	finalWTs, err := worktree.List(ctx, env.RepoDir)
+	if err != nil || len(finalWTs) != 1 {
+		t.Fatalf("expected concurrent worker 2 worktree cleaned up leaving only main repo, got %+v (err=%v)", finalWTs, err)
+	}
 }

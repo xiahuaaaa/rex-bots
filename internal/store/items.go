@@ -134,6 +134,20 @@ func (a Actor) Valid() bool {
 	}
 }
 
+// DeliveryState tracks the code delivery outcome of an item.
+type DeliveryState string
+
+const (
+	DeliveryStateNone     DeliveryState = ""
+	DeliveryStateReady    DeliveryState = "ready"
+	DeliveryStateMerged   DeliveryState = "merged"
+	DeliveryStatePROpened DeliveryState = "pr_opened"
+)
+
+func (d DeliveryState) Valid() bool {
+	return d == DeliveryStateNone || d == DeliveryStateReady || d == DeliveryStateMerged || d == DeliveryStatePROpened
+}
+
 // Item corresponds to the `items` table.
 type Item struct {
 	ID               string
@@ -149,6 +163,9 @@ type Item struct {
 	ReviewLocked     bool
 	SeenActed        bool
 	SnoozedUntil     *time.Time
+	DeliveryState    DeliveryState
+	PRURL            string
+	MergeCommit      string
 	Version          int64
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
@@ -194,6 +211,9 @@ type UpdateItemParams struct {
 	SeenActed        *bool
 	SnoozedUntil     *time.Time
 	ClearSnooze      bool
+	DeliveryState    *DeliveryState
+	PRURL            *string
+	MergeCommit      *string
 	Actor            Actor
 	EventNote        string
 }
@@ -341,7 +361,8 @@ func (s *Store) GetItem(ctx context.Context, id string) (*Item, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, space_id, title, status, needs_you_kind, summary, question,
 		       options_json, detail_path, active_dispatch_id, review_locked,
-		       seen_acted, snoozed_until, version, created_at, updated_at
+		       seen_acted, snoozed_until, delivery_state, pr_url, merge_commit,
+		       version, created_at, updated_at
 		FROM items WHERE id = ?`, id)
 	it, err := scanItem(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -393,7 +414,8 @@ func (s *Store) ListItems(ctx context.Context, f ListItemsFilter) ([]Item, error
 	query := `
 		SELECT id, space_id, title, status, needs_you_kind, summary, question,
 		       options_json, detail_path, active_dispatch_id, review_locked,
-		       seen_acted, snoozed_until, version, created_at, updated_at
+		       seen_acted, snoozed_until, delivery_state, pr_url, merge_commit,
+		       version, created_at, updated_at
 		FROM items`
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
@@ -506,6 +528,18 @@ func (s *Store) UpdateItem(ctx context.Context, p UpdateItemParams) (*Item, erro
 			u := p.SnoozedUntil.UTC()
 			next.SnoozedUntil = &u
 		}
+		if p.DeliveryState != nil {
+			if !p.DeliveryState.Valid() {
+				return fmt.Errorf("%w: invalid delivery_state %q", ErrInvalidInput, *p.DeliveryState)
+			}
+			next.DeliveryState = *p.DeliveryState
+		}
+		if p.PRURL != nil {
+			next.PRURL = strings.TrimSpace(*p.PRURL)
+		}
+		if p.MergeCommit != nil {
+			next.MergeCommit = strings.TrimSpace(*p.MergeCommit)
+		}
 
 		optsJSON, err := json.Marshal(next.Options)
 		if err != nil {
@@ -530,11 +564,13 @@ func (s *Store) UpdateItem(ctx context.Context, p UpdateItemParams) (*Item, erro
 				UPDATE items
 				SET title = ?, status = ?, needs_you_kind = ?, summary = ?, question = ?,
 				    options_json = ?, detail_path = ?, active_dispatch_id = ?,
-				    seen_acted = ?, snoozed_until = ?, version = version + 1, updated_at = ?
+				    seen_acted = ?, snoozed_until = ?, delivery_state = ?, pr_url = ?, merge_commit = ?,
+				    version = version + 1, updated_at = ?
 				WHERE id = ? AND version = ? AND review_locked = 0`,
 				next.Title, string(next.Status), kindNull, next.Summary, next.Question,
 				string(optsJSON), next.DetailPath, activeDispNull,
-				boolToInt(next.SeenActed), formatNullTime(next.SnoozedUntil), nowStr,
+				boolToInt(next.SeenActed), formatNullTime(next.SnoozedUntil),
+				string(next.DeliveryState), next.PRURL, next.MergeCommit, nowStr,
 				p.ID, p.ExpectedVersion,
 			)
 		} else {
@@ -542,11 +578,13 @@ func (s *Store) UpdateItem(ctx context.Context, p UpdateItemParams) (*Item, erro
 				UPDATE items
 				SET title = ?, status = ?, needs_you_kind = ?, summary = ?, question = ?,
 				    options_json = ?, detail_path = ?, active_dispatch_id = ?,
-				    seen_acted = ?, snoozed_until = ?, version = version + 1, updated_at = ?
+				    seen_acted = ?, snoozed_until = ?, delivery_state = ?, pr_url = ?, merge_commit = ?,
+				    version = version + 1, updated_at = ?
 				WHERE id = ? AND version = ?`,
 				next.Title, string(next.Status), kindNull, next.Summary, next.Question,
 				string(optsJSON), next.DetailPath, activeDispNull,
-				boolToInt(next.SeenActed), formatNullTime(next.SnoozedUntil), nowStr,
+				boolToInt(next.SeenActed), formatNullTime(next.SnoozedUntil),
+				string(next.DeliveryState), next.PRURL, next.MergeCommit, nowStr,
 				p.ID, p.ExpectedVersion,
 			)
 		}
@@ -889,7 +927,8 @@ func getItemTx(ctx context.Context, tx *sql.Tx, id string) (*Item, error) {
 	row := tx.QueryRowContext(ctx, `
 		SELECT id, space_id, title, status, needs_you_kind, summary, question,
 		       options_json, detail_path, active_dispatch_id, review_locked,
-		       seen_acted, snoozed_until, version, created_at, updated_at
+		       seen_acted, snoozed_until, delivery_state, pr_url, merge_commit,
+		       version, created_at, updated_at
 		FROM items WHERE id = ?`, id)
 	it, err := scanItem(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -908,18 +947,20 @@ func scanItem(r rowScanner) (*Item, error) {
 		reviewLocked  int
 		seenActed     int
 		snoozedUntil  sql.NullString
+		deliveryState string
 		createdStr    string
 		updatedStr    string
 	)
 	if err := r.Scan(
 		&it.ID, &it.SpaceID, &it.Title, &status, &needsYouKind, &it.Summary,
 		&it.Question, &optionsJSON, &it.DetailPath, &activeDisp,
-		&reviewLocked, &seenActed, &snoozedUntil, &it.Version,
-		&createdStr, &updatedStr,
+		&reviewLocked, &seenActed, &snoozedUntil, &deliveryState, &it.PRURL, &it.MergeCommit,
+		&it.Version, &createdStr, &updatedStr,
 	); err != nil {
 		return nil, err
 	}
 	it.Status = ItemStatus(status)
+	it.DeliveryState = DeliveryState(deliveryState)
 	if needsYouKind.Valid {
 		it.NeedsYouKind = NeedsYouKind(needsYouKind.String)
 	}

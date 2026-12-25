@@ -12,6 +12,7 @@ import (
 const (
 	defaultBotsSessionLabel = "bots"
 	terminalShellFlavor     = "com.superlogical.terminal.shell"
+	defaultChiefIdleGrace   = 2 * time.Second
 
 	WorkspaceWindowLabel = "rex-bots"
 	BoardBlockLabel      = "rex-bots-board"
@@ -27,6 +28,8 @@ type BridgeConfig struct {
 	DryRun           bool
 	Runner           CommandRunner
 	Observer         *Observer
+	Now              func() time.Time
+	ChiefIdleGrace   time.Duration
 }
 
 // Bridge coordinates Rex session layout actions, Step-in handoffs, Leaf review/plan
@@ -52,6 +55,12 @@ func NewBridge(cfg BridgeConfig) *Bridge {
 	if cfg.Runner == nil {
 		cfg.Runner = ExecRunner{}
 	}
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return time.Now().UTC() }
+	}
+	if cfg.ChiefIdleGrace == 0 {
+		cfg.ChiefIdleGrace = defaultChiefIdleGrace
+	}
 	return &Bridge{cfg: cfg}
 }
 
@@ -69,6 +78,27 @@ func (b *Bridge) AnyClientActive(idleThreshold time.Duration) bool {
 	return b.cfg.Observer.Tracker().IsAnyClientActive(time.Now().UTC(), idleThreshold)
 }
 
+// findBotsSession performs a read-only lookup for the configured bots session
+// without creating a new session or altering client focus.
+func (b *Bridge) findBotsSession(ctx context.Context) (SessionInfo, bool, error) {
+	raw, err := b.callRexAPI(ctx, "session.list", map[string]any{})
+	if err != nil {
+		return SessionInfo{}, false, fmt.Errorf("rexbridge: list sessions: %w", err)
+	}
+	var listRes struct {
+		Sessions []SessionInfo `json:"sessions"`
+	}
+	if err := json.Unmarshal(raw, &listRes); err != nil {
+		return SessionInfo{}, false, fmt.Errorf("rexbridge: decode session.list: %w", err)
+	}
+	for _, s := range listRes.Sessions {
+		if s.Label == b.cfg.BotsSessionLabel {
+			return s, true, nil
+		}
+	}
+	return SessionInfo{}, false, nil
+}
+
 // EnsureBotsSession returns the existing `bots` Rex session or creates it
 // idempotently without switching client focus away from unrelated sessions.
 func (b *Bridge) EnsureBotsSession(ctx context.Context) (SessionInfo, error) {
@@ -79,20 +109,10 @@ func (b *Bridge) EnsureBotsSession(ctx context.Context) (SessionInfo, error) {
 		}, nil
 	}
 
-	raw, err := b.callRexAPI(ctx, "session.list", map[string]any{})
-	if err != nil {
-		return SessionInfo{}, fmt.Errorf("rexbridge: list sessions: %w", err)
-	}
-	var listRes struct {
-		Sessions []SessionInfo `json:"sessions"`
-	}
-	if err := json.Unmarshal(raw, &listRes); err != nil {
-		return SessionInfo{}, fmt.Errorf("rexbridge: decode session.list: %w", err)
-	}
-	for _, s := range listRes.Sessions {
-		if s.Label == b.cfg.BotsSessionLabel {
-			return s, nil
-		}
+	if existing, ok, err := b.findBotsSession(ctx); err != nil {
+		return SessionInfo{}, err
+	} else if ok {
+		return existing, nil
 	}
 
 	createRaw, err := b.callRexAPI(ctx, "session.create", map[string]any{
@@ -375,6 +395,30 @@ func (b *Bridge) EnsureBotsWorkspace(ctx context.Context, opts BotsWorkspaceOpti
 	}
 
 	return res, nil
+}
+
+// FocusBlock focuses blockID within sessionID (making its window active in
+// that session). In DryRun mode it validates inputs and returns nil without
+// invoking the rex CLI.
+func (b *Bridge) FocusBlock(ctx context.Context, sessionID, blockID string) error {
+	sid := strings.TrimSpace(sessionID)
+	bid := strings.TrimSpace(blockID)
+	if err := validateSafeArg("sessionID", sid); err != nil {
+		return err
+	}
+	if err := validateSafeArg("blockID", bid); err != nil {
+		return err
+	}
+	if b.cfg.DryRun {
+		return nil
+	}
+	if _, err := b.callRexAPI(ctx, "session.focus_block", map[string]any{
+		"session_id": sid,
+		"block_id":   bid,
+	}); err != nil {
+		return fmt.Errorf("rexbridge: focus block %s in session %s: %w", bid, sid, err)
+	}
+	return nil
 }
 
 func (b *Bridge) listSessionBlocks(ctx context.Context, sessionID string) ([]BlockInfo, error) {

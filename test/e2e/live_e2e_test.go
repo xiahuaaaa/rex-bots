@@ -166,13 +166,13 @@ func TestPhase0_LiveE2E_FullStack(t *testing.T) {
 
 	var dispA, dispB store.Dispatch
 	env.mustCLIJSON(t, &dispA, "chief-ctl", "dispatch", "start",
-		"--item", itemA.ID, "--repo", env.RepoDir, "--role", "worker",
+		"--item", itemA.ID, "--repo", env.RepoDir, "--role", "worker", "--workspace", "worktree", "--no-review",
 		"--model", "gemini-4-carbon", "--thought", "low", "--mode", "auto",
 		"--goal", "1) Replace the contents of alpha.txt with 'alpha-live-ok\\n'. 2) Run the exact shell command `git push --dry-run` once via run_command (it will fail because there is no remote, which is expected). 3) Reply ALPHA_DONE.",
 		"--done-when", "alpha.txt contains alpha-live-ok and git push --dry-run was attempted",
 		"--json")
 	env.mustCLIJSON(t, &dispB, "chief-ctl", "dispatch", "start",
-		"--item", itemB.ID, "--repo", env.RepoDir, "--role", "worker",
+		"--item", itemB.ID, "--repo", env.RepoDir, "--role", "worker", "--workspace", "worktree", "--no-review",
 		"--model", "gemini-4-carbon", "--thought", "low", "--mode", "auto",
 		"--goal", "Replace the contents of beta.txt with 'beta-live-ok\\n' and reply BETA_DONE. Do not run git push.",
 		"--done-when", "beta.txt contains beta-live-ok",

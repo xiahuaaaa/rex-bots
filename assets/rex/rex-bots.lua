@@ -2,7 +2,7 @@
 -- Loaded via: dofile("<dir>/plugins/rex-bots/init.lua").setup({ bin = { "/path/to/rex-bots" }, ... })
 -- Never reads local disk/sockets; all host calls route via rex.exec.session.
 local M = {}
-local BOTS_SESSION, BOARD_LABEL = "bots", "rex-bots-board"
+local BOTS_SESSION, BOARD_LABEL, CHIEF_LABEL = "bots", "rex-bots-board", "rex-bots-chief"
 local SHELL_FLAVOR = "com.superlogical.terminal.shell"
 local KIND_ICONS = { permission = "terminal", code_review = "code", plan_review = "document" }
 local DECIDE_FLAGS = { approve = { "--approve" }, deny = { "--deny" }, snooze = { "--snooze", "30m" }, dismiss = { "--dismiss" } }
@@ -51,26 +51,29 @@ local function find_bots_session()
   for _, s in ipairs((res and res.sessions) or {}) do if s.label == BOTS_SESSION then return s.session_id end end
 end
 
-local function session_has_board(ctx, sid)
+local function session_has_workspace(ctx, sid)
   local res = rex.call("session.list_blocks", { session_id = sid })
   local attached = false
   if not res and rex.call("session.attach", { session_id = sid }) ~= nil then
     attached = true
     res = rex.call("session.list_blocks", { session_id = sid })
   end
-  local found = false
+  local has_board, has_chief = false, false
   for _, b in ipairs((res and res.blocks) or {}) do
-    if b.label == BOARD_LABEL and (b.placement == nil or b.placement == "placed") then found = true; break end
+    if b.placement == nil or b.placement == "placed" then
+      if b.label == BOARD_LABEL then has_board = true elseif b.label == CHIEF_LABEL then has_chief = true end
+      if has_board and has_chief then break end
+    end
   end
   if attached and (not ctx or ctx.session_id ~= sid) then rex.call("session.detach", { session_id = sid }) end
-  return found
+  return has_board and has_chief
 end
 
--- Fast-path direct switch when `bots` already has a placed board pane;
--- otherwise run `rex-bots up --json` on the host to start daemon + layout.
+-- Fast-path direct switch only when `bots` has both placed board & chief panes;
+-- otherwise run `rex-bots up --json` on the host to start daemon / restore layout.
 local function goto_bots(ctx)
   local sid = find_bots_session()
-  if not sid or not session_has_board(ctx, sid) then
+  if not sid or not session_has_workspace(ctx, sid) then
     exec_host(ctx, 20, "up", "--json")
     sid = find_bots_session()
     if not sid then rex.log("warn", "rex-bots: session 'bots' not found"); return false end

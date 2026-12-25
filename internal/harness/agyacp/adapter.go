@@ -24,9 +24,12 @@ const (
 	defaultBinary        = "agy"
 	defaultClientName    = "rex-bots"
 	defaultClientVersion = "0.1.0"
-	defaultCloseTimeout  = 5 * time.Second
-	defaultWaitTimeout   = 3 * time.Second
-	stderrRingLimit      = 32 * 1024
+	defaultCloseTimeout = 5 * time.Second
+	defaultWaitTimeout  = 3 * time.Second
+	stderrRingLimit     = 32 * 1024
+
+	maxTokensContinuations  = 1
+	maxTokensContinuePrompt = "Continue from where you stopped without repeating previous output."
 )
 
 // CommandFactory constructs an *exec.Cmd for launching an ACP subprocess.
@@ -434,6 +437,52 @@ func (s *agySession) Prompt(ctx context.Context, text string) (harness.TurnResul
 	s.turnTextBuf.Reset()
 	s.turnTextMu.Unlock()
 
+	res, err := s.promptOnce(ctx, text)
+	if err != nil {
+		return harness.TurnResult{}, err
+	}
+
+	s.turnTextMu.Lock()
+	combinedText := s.turnTextBuf.String()
+	s.turnTextMu.Unlock()
+	totalUsage := res.Usage
+
+	// Auto-continue at most once within the same turn if the model hit max_tokens.
+	continuations := 0
+	for continuations < maxTokensContinuations && isMaxTokensStopReason(res.StopReason) {
+		if ctx.Err() != nil || s.isClosed() {
+			break
+		}
+		continuations++
+
+		s.turnTextMu.Lock()
+		s.turnTextBuf.Reset()
+		s.turnTextMu.Unlock()
+
+		contRes, contErr := s.promptOnce(ctx, maxTokensContinuePrompt)
+		if contErr != nil {
+			return harness.TurnResult{}, contErr
+		}
+
+		s.turnTextMu.Lock()
+		contText := s.turnTextBuf.String()
+		s.turnTextMu.Unlock()
+
+		combinedText += contText
+		totalUsage = addUsage(totalUsage, contRes.Usage)
+		res = contRes
+	}
+
+	res.OutputText = combinedText
+	res.Usage = totalUsage
+	if continuations > 0 {
+		res.ContinuedFromMaxTokens = true
+		res.ContinuationCount = continuations
+	}
+	return res, nil
+}
+
+func (s *agySession) promptOnce(ctx context.Context, text string) (harness.TurnResult, error) {
 	req := sessionPromptParams{
 		SessionID: s.sessionID,
 		Prompt: []promptContentBlock{
@@ -454,16 +503,27 @@ func (s *agySession) Prompt(ctx context.Context, text string) (harness.TurnResul
 	// Ensure all session/update notifications queued before prompt completion have been delivered.
 	s.updates.Flush(ctx, s.sessionCtx)
 
-	res, err := parseTurnResult(s.sessionID, rawRes)
-	if err != nil {
-		return harness.TurnResult{}, err
+	return parseTurnResult(s.sessionID, rawRes)
+}
+
+func isMaxTokensStopReason(stopReason string) bool {
+	switch strings.ToLower(strings.TrimSpace(stopReason)) {
+	case "max_tokens", "max_output_tokens", "length":
+		return true
+	default:
+		return false
 	}
+}
 
-	s.turnTextMu.Lock()
-	res.OutputText = s.turnTextBuf.String()
-	s.turnTextMu.Unlock()
-
-	return res, nil
+func addUsage(a, b harness.Usage) harness.Usage {
+	return harness.Usage{
+		InputTokens:       a.InputTokens + b.InputTokens,
+		CachedReadTokens:  a.CachedReadTokens + b.CachedReadTokens,
+		CachedWriteTokens: a.CachedWriteTokens + b.CachedWriteTokens,
+		OutputTokens:      a.OutputTokens + b.OutputTokens,
+		ThoughtTokens:     a.ThoughtTokens + b.ThoughtTokens,
+		TotalTokens:       a.TotalTokens + b.TotalTokens,
+	}
 }
 
 func parseTurnResult(sessionID string, raw json.RawMessage) (harness.TurnResult, error) {

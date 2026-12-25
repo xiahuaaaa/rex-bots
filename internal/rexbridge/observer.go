@@ -2,6 +2,7 @@ package rexbridge
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -81,6 +82,33 @@ type ClientPrincipal struct {
 	LoginName string `json:"login_name,omitempty"`
 }
 
+// LuaArray decodes JSON arrays normally and also tolerates an empty JSON object
+// `{}` emitted by Rex's Lua rex.json.encode({}) for empty tables. Any non-empty
+// JSON object fails closed with a decode error so schema bugs are never masked.
+type LuaArray[T any] []T
+
+// UnmarshalJSON implements json.Unmarshaler with empty-object `{}` tolerance.
+func (a *LuaArray[T]) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*a = nil
+		return nil
+	}
+	if trimmed[0] == '{' {
+		if len(trimmed) >= 2 && trimmed[len(trimmed)-1] == '}' && len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0 {
+			*a = make([]T, 0)
+			return nil
+		}
+		return fmt.Errorf("rexbridge: cannot unmarshal non-empty object into slice %T", []T(nil))
+	}
+	var out []T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return err
+	}
+	*a = out
+	return nil
+}
+
 // ClientInfo mirrors a connected Rex client (local Mac app or Remote Mac/iOS client).
 type ClientInfo struct {
 	ClientID         string          `json:"client_id"`
@@ -90,6 +118,33 @@ type ClientInfo struct {
 	ConnectionState  string          `json:"connection_state,omitempty"`
 	ConnectionLostAt string          `json:"connection_lost_at,omitempty"`
 	SessionIDs       []string        `json:"session_ids,omitempty"`
+}
+
+// UnmarshalJSON tolerates Lua empty-table `{}` encoding for session_ids.
+func (c *ClientInfo) UnmarshalJSON(data []byte) error {
+	type wireClient struct {
+		ClientID         string           `json:"client_id"`
+		Info             ClientDetails    `json:"info,omitempty"`
+		Principal        ClientPrincipal  `json:"principal,omitempty"`
+		ConnectedAt      string           `json:"connected_at,omitempty"`
+		ConnectionState  string           `json:"connection_state,omitempty"`
+		ConnectionLostAt string           `json:"connection_lost_at,omitempty"`
+		SessionIDs       LuaArray[string] `json:"session_ids,omitempty"`
+	}
+	var w wireClient
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	*c = ClientInfo{
+		ClientID:         w.ClientID,
+		Info:             w.Info,
+		Principal:        w.Principal,
+		ConnectedAt:      w.ConnectedAt,
+		ConnectionState:  w.ConnectionState,
+		ConnectionLostAt: w.ConnectionLostAt,
+		SessionIDs:       []string(w.SessionIDs),
+	}
+	return nil
 }
 
 // IsConnectedApp reports whether c is a live interactive Rex app client
@@ -134,43 +189,121 @@ type ObserverEvent struct {
 }
 
 // ParseObserverLine parses and validates a single NDJSON line from observer.lua.
+// All array fields accept both JSON arrays `[...]` and Lua empty tables `{}`
+// via LuaArray[T], while rejecting non-empty objects fail-closed.
 func ParseObserverLine(line []byte) (ObserverEvent, error) {
 	trimmed := strings.TrimSpace(string(line))
 	if trimmed == "" {
 		return ObserverEvent{}, errors.New("rexbridge: empty observer line")
 	}
 
-	// Because `blocks` is a map on `snapshot` and a list on `session_created`,
-	// decode `blocks` via json.RawMessage first.
-	var raw struct {
-		ObserverEvent
-		RawBlocks json.RawMessage `json:"blocks"`
+	var wire struct {
+		V              int                                        `json:"v"`
+		Event          string                                     `json:"event"`
+		TS             int64                                      `json:"ts,omitempty"`
+		SessionID      string                                     `json:"session_id,omitempty"`
+		BlockID        string                                     `json:"block_id,omitempty"`
+		WindowID       string                                     `json:"window_id,omitempty"`
+		ClientID       string                                     `json:"client_id,omitempty"`
+		Label          string                                     `json:"label,omitempty"`
+		ID             string                                     `json:"id,omitempty"`
+		IDs            LuaArray[string]                           `json:"ids,omitempty"`
+		Reason         string                                     `json:"reason,omitempty"`
+		Record         *ProgramStatusRecord                       `json:"record,omitempty"`
+		Revision       *int64                                     `json:"revision,omitempty"`
+		Added          LuaArray[BlockInfo]                        `json:"added,omitempty"`
+		Removed        LuaArray[string]                           `json:"removed,omitempty"`
+		Detached       LuaArray[string]                           `json:"detached,omitempty"`
+		PlacedBlockIDs LuaArray[string]                           `json:"placed_block_ids,omitempty"`
+		Client         *ClientInfo                                `json:"client,omitempty"`
+		Sessions       LuaArray[SessionInfo]                      `json:"sessions,omitempty"`
+		RawBlocks      json.RawMessage                            `json:"blocks,omitempty"`
+		Statuses       map[string]LuaArray[ProgramStatusRecord]   `json:"statuses,omitempty"`
+		Clients        LuaArray[ClientInfo]                       `json:"clients,omitempty"`
+		Op             string                                     `json:"op,omitempty"`
+		Error          string                                     `json:"error,omitempty"`
 	}
-	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
+	if err := json.Unmarshal([]byte(trimmed), &wire); err != nil {
 		return ObserverEvent{}, fmt.Errorf("rexbridge: decode observer event: %w", err)
 	}
-	ev := raw.ObserverEvent
-	if ev.V != ObserverSchemaVersion {
-		return ObserverEvent{}, fmt.Errorf("rexbridge: unsupported observer schema version %d (want %d)", ev.V, ObserverSchemaVersion)
+	if wire.V != ObserverSchemaVersion {
+		return ObserverEvent{}, fmt.Errorf("rexbridge: unsupported observer schema version %d (want %d)", wire.V, ObserverSchemaVersion)
 	}
-	if strings.TrimSpace(ev.Event) == "" {
+	if strings.TrimSpace(wire.Event) == "" {
 		return ObserverEvent{}, errors.New("rexbridge: observer event missing event field")
 	}
 
-	if len(raw.RawBlocks) > 0 && string(raw.RawBlocks) != "null" {
-		switch raw.RawBlocks[0] {
-		case '{':
-			var bySession map[string][]BlockInfo
-			if err := json.Unmarshal(raw.RawBlocks, &bySession); err != nil {
+	ev := ObserverEvent{
+		V:              wire.V,
+		Event:          wire.Event,
+		TS:             wire.TS,
+		SessionID:      wire.SessionID,
+		BlockID:        wire.BlockID,
+		WindowID:       wire.WindowID,
+		ClientID:       wire.ClientID,
+		Label:          wire.Label,
+		ID:             wire.ID,
+		IDs:            []string(wire.IDs),
+		Reason:         wire.Reason,
+		Record:         wire.Record,
+		Revision:       wire.Revision,
+		Added:          []BlockInfo(wire.Added),
+		Removed:        []string(wire.Removed),
+		Detached:       []string(wire.Detached),
+		PlacedBlockIDs: []string(wire.PlacedBlockIDs),
+		Client:         wire.Client,
+		Sessions:       []SessionInfo(wire.Sessions),
+		Clients:        []ClientInfo(wire.Clients),
+		Op:             wire.Op,
+		Error:          wire.Error,
+	}
+
+	if wire.Statuses != nil {
+		ev.Statuses = make(map[string][]ProgramStatusRecord, len(wire.Statuses))
+		for bid, recs := range wire.Statuses {
+			ev.Statuses[bid] = []ProgramStatusRecord(recs)
+		}
+	}
+
+	rawBlocks := bytes.TrimSpace(wire.RawBlocks)
+	if len(rawBlocks) > 0 && !bytes.Equal(rawBlocks, []byte("null")) {
+		// Dispatch explicitly by event name so `"blocks":{}` on `session_created`
+		// (emitted by Lua rex.json.encode({}) for an empty session) is decoded as
+		// an empty SessionBlocks slice rather than misclassified as a snapshot map.
+		switch ev.Event {
+		case "snapshot":
+			var bySession map[string]LuaArray[BlockInfo]
+			if err := json.Unmarshal(rawBlocks, &bySession); err != nil {
 				return ObserverEvent{}, fmt.Errorf("rexbridge: decode snapshot blocks map: %w", err)
 			}
-			ev.Blocks = bySession
-		case '[':
-			var list []BlockInfo
-			if err := json.Unmarshal(raw.RawBlocks, &list); err != nil {
+			ev.Blocks = make(map[string][]BlockInfo, len(bySession))
+			for sid, blist := range bySession {
+				ev.Blocks[sid] = []BlockInfo(blist)
+			}
+		case "session_created":
+			var list LuaArray[BlockInfo]
+			if err := json.Unmarshal(rawBlocks, &list); err != nil {
 				return ObserverEvent{}, fmt.Errorf("rexbridge: decode session blocks list: %w", err)
 			}
-			ev.SessionBlocks = list
+			ev.SessionBlocks = []BlockInfo(list)
+		default:
+			switch rawBlocks[0] {
+			case '{':
+				var bySession map[string]LuaArray[BlockInfo]
+				if err := json.Unmarshal(rawBlocks, &bySession); err != nil {
+					return ObserverEvent{}, fmt.Errorf("rexbridge: decode blocks map: %w", err)
+				}
+				ev.Blocks = make(map[string][]BlockInfo, len(bySession))
+				for sid, blist := range bySession {
+					ev.Blocks[sid] = []BlockInfo(blist)
+				}
+			case '[':
+				var list LuaArray[BlockInfo]
+				if err := json.Unmarshal(rawBlocks, &list); err != nil {
+					return ObserverEvent{}, fmt.Errorf("rexbridge: decode blocks list: %w", err)
+				}
+				ev.SessionBlocks = []BlockInfo(list)
+			}
 		}
 	}
 	return ev, nil

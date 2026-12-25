@@ -22,12 +22,19 @@ const (
 	ActionPrevSpace
 	ActionNextSpace
 	ActionConfirmSpace
+	ActionTogglePlanned
 	ActionApprove
+	ActionApproveSimilar
 	ActionDeny
 	ActionOpenLeaf
+	ActionMerge
+	ActionCreatePR
+	ActionRework
 	ActionStepIn
 	ActionHandBack
+	ActionOpenChief
 	ActionRefresh
+	ActionToggleMouse
 	ActionToggleHelp
 	ActionQuit
 	actionSentinel // Keep last; used by drift-prevention tests.
@@ -138,12 +145,24 @@ var boardKeyBindingsList = []KeyBinding{
 		Group:       KeyGroupNavigation,
 	},
 	{
-		Action:      ActionConfirmSpace,
-		Keys:        []string{"enter"},
-		KeyLabel:    "Enter",
-		Description: "Apply Space filter and focus board",
+		Action:           ActionConfirmSpace,
+		Keys:             []string{"enter"},
+		KeyLabel:         "Enter",
+		FooterKey:        "Enter",
+		ShortLabel:       "Inspect",
+		NarrowLabel:      "Inspect",
+		Description:      "Inspect worker progress / toggle Planned / confirm Space",
+		Group:            KeyGroupNavigation,
+		ShowInWideFooter: true,
+	},
+	{
+		Action:      ActionTogglePlanned,
+		Keys:        []string{"P"},
+		KeyLabel:    "P",
+		FooterKey:   "P",
+		ShortLabel:  "Planned",
+		Description: "Expand or collapse PLANNED section",
 		Group:       KeyGroupNavigation,
-		WideOnly:    true,
 	},
 	{
 		Action:             ActionApprove,
@@ -155,6 +174,15 @@ var boardKeyBindingsList = []KeyBinding{
 		Group:              KeyGroupActions,
 		ShowInWideFooter:   true,
 		ShowInNarrowFooter: true,
+	},
+	{
+		Action:      ActionApproveSimilar,
+		Keys:        []string{"A"},
+		KeyLabel:    "A",
+		FooterKey:   "A",
+		ShortLabel:  "Similar",
+		Description: "Allow & remember similar rule for Space (safe rules only)",
+		Group:       KeyGroupActions,
 	},
 	{
 		Action:             ActionDeny,
@@ -179,10 +207,40 @@ var boardKeyBindingsList = []KeyBinding{
 		ShowInNarrowFooter: true,
 	},
 	{
+		Action:           ActionMerge,
+		Keys:             []string{"m"},
+		KeyLabel:         "m",
+		FooterKey:        "m",
+		ShortLabel:       "Merge",
+		NarrowLabel:      "Merge",
+		Description:      "Fast-forward merge ready item locally",
+		Group:            KeyGroupActions,
+		ShowInWideFooter: true,
+	},
+	{
+		Action:           ActionCreatePR,
+		Keys:             []string{"p"},
+		KeyLabel:         "p",
+		FooterKey:        "p",
+		ShortLabel:       "PR",
+		Description:      "Push branch & create PR for ready item",
+		Group:            KeyGroupActions,
+		ShowInWideFooter: false,
+	},
+	{
+		Action:      ActionRework,
+		Keys:        []string{"w"},
+		KeyLabel:    "w",
+		FooterKey:   "w",
+		ShortLabel:  "Rework",
+		Description: "Request rework on selected item/dispatch",
+		Group:       KeyGroupActions,
+	},
+	{
 		Action:             ActionStepIn,
 		Keys:               []string{"s"},
 		KeyLabel:           "s",
-		ShortLabel:         "Step in",
+		ShortLabel:         "Step",
 		NarrowLabel:        "Step",
 		Description:        "Step into selected dispatch in agy",
 		Group:              KeyGroupActions,
@@ -193,9 +251,21 @@ var boardKeyBindingsList = []KeyBinding{
 		Action:             ActionHandBack,
 		Keys:               []string{"h"},
 		KeyLabel:           "h",
-		ShortLabel:         "Hand back",
+		ShortLabel:         "Back",
 		NarrowLabel:        "Back",
 		Description:        "Hand dispatch back to daemon",
+		Group:              KeyGroupActions,
+		ShowInWideFooter:   true,
+		ShowInNarrowFooter: true,
+	},
+	{
+		Action:             ActionOpenChief,
+		Keys:               []string{"c"},
+		KeyLabel:           "c",
+		FooterKey:          "c",
+		ShortLabel:         "Chief",
+		NarrowLabel:        "Chief",
+		Description:        "Open or focus Chief (agy) pane",
 		Group:              KeyGroupActions,
 		ShowInWideFooter:   true,
 		ShowInNarrowFooter: true,
@@ -208,6 +278,18 @@ var boardKeyBindingsList = []KeyBinding{
 		Description:      "Refresh snapshot / reconnect daemon",
 		Group:            KeyGroupGeneral,
 		ShowInWideFooter: true,
+	},
+	{
+		Action:             ActionToggleMouse,
+		Keys:               []string{"M"},
+		KeyLabel:           "M",
+		FooterKey:          "M",
+		ShortLabel:         "Mouse",
+		NarrowLabel:        "Mouse",
+		Description:        "Toggle Rex native select / board mouse mode",
+		Group:              KeyGroupGeneral,
+		ShowInWideFooter:   true,
+		ShowInNarrowFooter: true,
 	},
 	{
 		Action:             ActionToggleHelp,
@@ -263,43 +345,63 @@ func lookupKeyAction(key string) (KeyAction, bool) {
 	return act, ok
 }
 
+type footerSegment struct {
+	text   string
+	action KeyAction
+}
+
 // formatFooterFromBindings dynamically constructs the footer hint line from
 // boardKeyBindingsList so footer hints never drift from actual key handling.
 func formatFooterFromBindings(narrow bool) string {
-	return strings.Join(footerSegmentsFromBindings(narrow), "  ")
+	segs := footerSegmentsFromBindings(narrow)
+	return joinFooterSegments(segs)
 }
 
 // formatFooterFitWidth renders footer hints derived from boardKeyBindingsList
 // while keeping the high-priority trailing hints (`[?] Help` and `[q] Quit`)
 // visible even on narrow split panes or mobile terminals.
 func formatFooterFitWidth(narrow bool, maxWidth int) string {
+	text, _ := formatFooterFitWidthWithSegments(narrow, maxWidth)
+	return text
+}
+
+func formatFooterFitWidthWithSegments(narrow bool, maxWidth int) (string, []footerSegment) {
 	segs := footerSegmentsFromBindings(narrow)
-	full := strings.Join(segs, "  ")
+	full := joinFooterSegments(segs)
 	if maxWidth <= 0 || len(segs) <= 2 || displayWidth(full) <= maxWidth {
-		return full
+		return full, segs
 	}
 
 	// Preserve trailing general hints (Help, Quit) while filling leading hints that fit.
-	tail := strings.Join(segs[len(segs)-2:], "  ")
+	tailSegs := segs[len(segs)-2:]
+	tail := joinFooterSegments(tailSegs)
 	if displayWidth(tail) >= maxWidth {
-		return tail
+		return tail, tailSegs
 	}
-	var kept []string
+	var kept []footerSegment
 	used := displayWidth(tail)
 	for _, seg := range segs[:len(segs)-2] {
-		need := displayWidth(seg) + 2
+		need := displayWidth(seg.text) + 2
 		if used+need > maxWidth {
 			break
 		}
 		kept = append(kept, seg)
 		used += need
 	}
-	kept = append(kept, segs[len(segs)-2:]...)
-	return strings.Join(kept, "  ")
+	kept = append(kept, tailSegs...)
+	return joinFooterSegments(kept), kept
 }
 
-func footerSegmentsFromBindings(narrow bool) []string {
-	var parts []string
+func joinFooterSegments(segs []footerSegment) string {
+	parts := make([]string, len(segs))
+	for i, s := range segs {
+		parts[i] = s.text
+	}
+	return strings.Join(parts, "  ")
+}
+
+func footerSegmentsFromBindings(narrow bool) []footerSegment {
+	var parts []footerSegment
 	for _, b := range boardKeyBindingsList {
 		if narrow {
 			if !b.ShowInNarrowFooter {
@@ -318,11 +420,13 @@ func footerSegmentsFromBindings(narrow bool) []string {
 		if narrow && b.NarrowLabel != "" {
 			label = b.NarrowLabel
 		}
+		var text string
 		if strings.HasPrefix(fk, "[") && strings.HasSuffix(fk, "]") {
-			parts = append(parts, fmt.Sprintf("%s %s", fk, label))
+			text = fmt.Sprintf("%s %s", fk, label)
 		} else {
-			parts = append(parts, fmt.Sprintf("[%s] %s", fk, label))
+			text = fmt.Sprintf("[%s] %s", fk, label)
 		}
+		parts = append(parts, footerSegment{text: text, action: b.Action})
 	}
 	return parts
 }

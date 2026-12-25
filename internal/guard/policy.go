@@ -58,9 +58,37 @@ func (v Verdict) ToHookOutput() HookOutput {
 	}
 }
 
-// PreToolUseInput matches agy's camelCase PreToolUse stdin JSON contract.
+// ChiefConversationIDFileName is the pinned Chief agy conversation UUID file inside chief-home.
+const ChiefConversationIDFileName = ".conversation-id"
+
+// IsValidUUID reports whether s is a canonical 36-character hex UUID
+// (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+func IsValidUUID(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+// PreToolUseInput matches agy's camelCase hook stdin JSON contract
+// (shared by PreToolUse and SessionStart lifecycle hooks).
 type PreToolUseInput struct {
 	ConversationID        string         `json:"conversationId,omitempty"`
+	ParentConversationID  string         `json:"parentConversationId,omitempty"`
 	WorkspacePaths        []string       `json:"workspacePaths,omitempty"`
 	TranscriptPath        string         `json:"transcriptPath,omitempty"`
 	ArtifactDirectoryPath string         `json:"artifactDirectoryPath,omitempty"`
@@ -86,7 +114,8 @@ type RuleConfig struct {
 	WorkspaceRoot        string
 	CWD                  string
 	ProtectedPaths       []string // Extra sensitive directories/files to protect.
-	AllowedSubpaths      []string // Subpaths exempted from broader protected roots (e.g. a worker's own worktree).
+	AllowedSubpaths      []string // Subpaths exempted from broader protected roots (e.g. a worker's own worktree or session brain).
+	AllowedWriteRoots    []string // Additional write roots permitted alongside WorkspaceRoot (e.g. session brain dir).
 	AllowedExternalHosts []string // Hostnames allowed for HTTP POST/PUT/DELETE/PATCH.
 }
 
@@ -95,9 +124,22 @@ type WorkerPolicyConfig struct {
 	WorktreeRoot         string
 	ReadOnly             bool
 	HomeDir              string
+	AppDataDir           string // Optional; defaults to ANTIGRAVITY_APP_DATA_DIR or ~/.gemini/antigravity-cli.
 	RexBotsHome          string
 	ProtectedPaths       []string
 	AllowedExternalHosts []string
+}
+
+// WorkerPermissionInput supplies context for EvaluateWorkerPermissionAutoAllow.
+type WorkerPermissionInput struct {
+	HomeDir        string
+	AppDataDir     string // Optional; defaults to ANTIGRAVITY_APP_DATA_DIR or ~/.gemini/antigravity-cli.
+	RexBotsHome    string
+	WorktreeRoot   string
+	ConversationID string
+	ToolName       string
+	ToolTitle      string
+	ToolArgsJSON   string
 }
 
 // ChiefPolicyConfig configures Chief PreToolUse evaluation.
@@ -251,7 +293,16 @@ func EvaluatePathAccess(target string, write bool, cfg RuleConfig) Verdict {
 	if write && strings.TrimSpace(cfg.WorkspaceRoot) != "" {
 		wsRoot := resolveCandidatePath(cfg.WorkspaceRoot, home, "")
 		resolved := resolveCandidatePath(target, home, cwd)
-		if wsRoot != "" && resolved != "" && !isWithinDir(resolved, wsRoot) {
+		inAllowedWrite := wsRoot != "" && resolved != "" && isWithinDir(resolved, wsRoot)
+		if !inAllowedWrite && resolved != "" {
+			for _, wr := range cfg.AllowedWriteRoots {
+				if rwr := resolveCandidatePath(wr, home, ""); rwr != "" && isWithinDir(resolved, rwr) {
+					inAllowedWrite = true
+					break
+				}
+			}
+		}
+		if wsRoot != "" && resolved != "" && !inAllowedWrite {
 			return Verdict{
 				Decision: DecisionForceAsk,
 				Reason:   fmt.Sprintf("write to path %q outside workspace requires confirmation", target),
@@ -522,6 +573,9 @@ func evaluateGit(args []string) Verdict {
 			RuleID:   "git-push",
 		}
 	case "merge":
+		if isFastForwardOnlyMerge(subArgs) {
+			return Verdict{Decision: DecisionAllow}
+		}
 		return Verdict{
 			Decision: DecisionForceAsk,
 			Reason:   "irreversible git merge requires confirmation",
@@ -829,8 +883,17 @@ func EvaluateWorker(input PreToolUseInput, cfg WorkerPolicyConfig) Verdict {
 		rcfg.AllowedSubpaths = append(rcfg.AllowedSubpaths, cfg.WorktreeRoot)
 	}
 	home := rcfg.resolvedHome()
+	appDataDir := resolveAppDataDir(cfg.AppDataDir, home)
+	if appDataDir != "" && appDataDir != string(filepath.Separator) && appDataDir != home {
+		rcfg.ProtectedPaths = append(rcfg.ProtectedPaths, appDataDir)
+	}
+	sessionBrainDir := resolveSessionBrainDir(appDataDir, input.ConversationID, home)
+	if sessionBrainDir != "" {
+		rcfg.AllowedSubpaths = append(rcfg.AllowedSubpaths, sessionBrainDir)
+		rcfg.AllowedWriteRoots = append(rcfg.AllowedWriteRoots, sessionBrainDir)
+	}
 
-	// Hard deny any attempt to tamper with local guard hook files inside the worktree.
+	// Hard deny any attempt to tamper with local guard hook files or the .agents/ directory inside the workspace.
 	isWorkerGuardFile := func(target string) bool {
 		if strings.TrimSpace(cfg.WorktreeRoot) == "" || strings.TrimSpace(target) == "" {
 			return false
@@ -840,8 +903,12 @@ func EvaluateWorker(input PreToolUseInput, cfg WorkerPolicyConfig) Verdict {
 		if wsRoot == "" || resolved == "" {
 			return false
 		}
-		hooksPath := filepath.Join(wsRoot, ".agents", "hooks.json")
-		scriptPath := filepath.Join(wsRoot, ".agents", "rexbots-guard.sh")
+		agentsDir := filepath.Join(wsRoot, ".agents")
+		if isWithinDir(resolved, agentsDir) {
+			return true
+		}
+		hooksPath := filepath.Join(agentsDir, "hooks.json")
+		scriptPath := filepath.Join(agentsDir, "rexbots-guard.sh")
 		return resolved == hooksPath || resolved == scriptPath
 	}
 
@@ -894,31 +961,9 @@ func EvaluateWorker(input PreToolUseInput, cfg WorkerPolicyConfig) Verdict {
 		return Verdict{Decision: DecisionAllow, Reason: "worker file edit allowed", RuleID: "allow"}
 	}
 
-	// Workers may read (never write) the shared space brief at <rex-bots-home>/spaces/<space>/context.md.
-	// resolveCandidatePath resolves symlinks first so a symlinked context.md cannot escape to state.sqlite.
-	isWorkerReadableSpaceContext := func(target string) bool {
-		resolved := resolveCandidatePath(target, home, cwd)
-		if resolved == "" {
-			return false
-		}
-		if strings.TrimSpace(cfg.RexBotsHome) != "" {
-			rexSpaces := resolveCandidatePath(filepath.Join(cfg.RexBotsHome, "spaces"), home, "")
-			if rexSpaces != "" && isSpaceContextPath(resolved, rexSpaces) {
-				return true
-			}
-		}
-		if home != "" {
-			defaultSpaces := resolveCandidatePath(filepath.Join(home, ".local", "share", "rex-bots", "spaces"), home, "")
-			if defaultSpaces != "" && isSpaceContextPath(resolved, defaultSpaces) {
-				return true
-			}
-		}
-		return false
-	}
-
 	if _, isRead := readFileTools[toolName]; isRead {
 		for _, p := range paths {
-			if isWorkerReadableSpaceContext(p) {
+			if isWorkerReadableAllowlistedPath(p, home, cwd, cfg.RexBotsHome, appDataDir) {
 				continue
 			}
 			if v := EvaluatePathAccess(p, false, rcfg); v.Decision != DecisionAllow {
@@ -936,6 +981,905 @@ func EvaluateWorker(input PreToolUseInput, cfg WorkerPolicyConfig) Verdict {
 	}
 
 	return Verdict{Decision: DecisionAllow, Reason: "tool allowed", RuleID: "allow"}
+}
+
+// isFastForwardOnlyMerge reports whether git merge arguments explicitly specify
+// --ff-only and do NOT contradict it with --no-ff.
+func isFastForwardOnlyMerge(subArgs []string) bool {
+	hasFFOnly := false
+	hasNoFF := false
+	for _, a := range subArgs {
+		if a == "--" {
+			break
+		}
+		switch a {
+		case "--ff-only":
+			hasFFOnly = true
+		case "--no-ff":
+			hasNoFF = true
+		}
+	}
+	return hasFFOnly && !hasNoFF
+}
+
+func resolveAppDataDir(explicit, home string) string {
+	raw := strings.TrimSpace(explicit)
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR"))
+	}
+	if raw == "" {
+		if home == "" {
+			return ""
+		}
+		return resolveCandidatePath(filepath.Join(home, ".gemini", "antigravity-cli"), home, "")
+	}
+	if strings.HasPrefix(raw, "~") || strings.HasPrefix(raw, "$HOME") || strings.HasPrefix(raw, "${HOME}") || filepath.IsAbs(raw) {
+		return resolveCandidatePath(raw, home, "")
+	}
+	if home == "" {
+		return ""
+	}
+	return resolveCandidatePath(filepath.Join(home, ".gemini", raw), home, "")
+}
+
+// resolveSessionBrainDir returns the resolved path to <appDataDir>/brain/<conversationId>
+// iff conversationID is a canonical 36-char hex UUID and appDataDir is non-empty.
+func resolveSessionBrainDir(appDataDir, conversationID, home string) string {
+	if appDataDir == "" || !IsValidUUID(conversationID) {
+		return ""
+	}
+	cid := strings.ToLower(strings.TrimSpace(conversationID))
+	return resolveCandidatePath(filepath.Join(appDataDir, "brain", cid), home, "")
+}
+
+// isWorkerReadableAllowlistedPath reports whether target resolves (after symlink
+// expansion) to one of the strictly read-only metadata paths a worker may inspect:
+//   - <rex-bots-home>/spaces/<space>/context.md
+//   - <appDataDir>/mcp/**
+//   - ~/.gemini/**/skills/**
+func isWorkerReadableAllowlistedPath(target, home, cwd, rexBotsHome, appDataDir string) bool {
+	resolved := resolveCandidatePath(target, home, cwd)
+	if resolved == "" {
+		return false
+	}
+	if isWorkerReadableSpaceContextResolved(resolved, home, rexBotsHome) {
+		return true
+	}
+	if isWorkerReadableMCPResolved(resolved, home, appDataDir) {
+		return true
+	}
+	if isWorkerReadableSkillsResolved(resolved, home, appDataDir) {
+		return true
+	}
+	return false
+}
+
+func isWorkerReadableSpaceContextResolved(resolved, home, rexBotsHome string) bool {
+	if strings.TrimSpace(rexBotsHome) != "" {
+		rexSpaces := resolveCandidatePath(filepath.Join(rexBotsHome, "spaces"), home, "")
+		if rexSpaces != "" && isSpaceContextPath(resolved, rexSpaces) {
+			return true
+		}
+	}
+	if home != "" {
+		defaultSpaces := resolveCandidatePath(filepath.Join(home, ".local", "share", "rex-bots", "spaces"), home, "")
+		if defaultSpaces != "" && isSpaceContextPath(resolved, defaultSpaces) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWorkerReadableMCPResolved(resolved, home, appDataDir string) bool {
+	if appDataDir == "" {
+		return false
+	}
+	mcpDir := resolveCandidatePath(filepath.Join(appDataDir, "mcp"), home, "")
+	return mcpDir != "" && isWithinDir(resolved, mcpDir)
+}
+
+func isWorkerReadableSkillsResolved(resolved, home, appDataDir string) bool {
+	if appDataDir != "" {
+		brainRoot := resolveCandidatePath(filepath.Join(appDataDir, "brain"), home, "")
+		if brainRoot != "" && isWithinDir(resolved, brainRoot) {
+			return false
+		}
+	}
+	hasSkillsOutsideBrain := func(root string) bool {
+		if root == "" || !isWithinDir(resolved, root) || resolved == root {
+			return false
+		}
+		rel, err := filepath.Rel(root, resolved)
+		if err != nil {
+			return false
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+			if seg == "brain" {
+				return false
+			}
+			if seg == "skills" {
+				return true
+			}
+		}
+		return false
+	}
+	if home != "" {
+		geminiRoot := resolveCandidatePath(filepath.Join(home, ".gemini"), home, "")
+		if hasSkillsOutsideBrain(geminiRoot) {
+			return true
+		}
+	}
+	if appDataDir != "" {
+		if hasSkillsOutsideBrain(appDataDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateWorkerPermissionAutoAllow returns (true, reason) ONLY when a worker's
+// ACP session/request_permission is provably safe to auto-approve without human
+// interruption (fail-closed by default).
+func EvaluateWorkerPermissionAutoAllow(in WorkerPermissionInput) (bool, string) {
+	toolName := strings.ToLower(strings.TrimSpace(in.ToolName))
+	if toolName == "" {
+		return false, ""
+	}
+
+	rawArgsTrimmed := strings.TrimSpace(in.ToolArgsJSON)
+	var rawArgs json.RawMessage
+	if rawArgsTrimmed != "" {
+		if !json.Valid([]byte(rawArgsTrimmed)) {
+			return false, ""
+		}
+		rawArgs = json.RawMessage(rawArgsTrimmed)
+	}
+
+	effectiveCWD := strings.TrimSpace(in.WorktreeRoot)
+	argCWD := extractCWDArg(rawArgs)
+
+	wcfg := WorkerPolicyConfig{
+		WorktreeRoot: strings.TrimSpace(in.WorktreeRoot),
+		HomeDir:      strings.TrimSpace(in.HomeDir),
+		AppDataDir:   strings.TrimSpace(in.AppDataDir),
+		RexBotsHome:  strings.TrimSpace(in.RexBotsHome),
+	}
+
+	rcfg := RuleConfig{
+		HomeDir:     wcfg.HomeDir,
+		RexBotsHome: wcfg.RexBotsHome,
+	}
+	home := rcfg.resolvedHome()
+	wsRoot := ""
+	if wcfg.WorktreeRoot != "" {
+		wsRoot = resolveCandidatePath(wcfg.WorktreeRoot, home, "")
+	}
+	appDataDir := resolveAppDataDir(wcfg.AppDataDir, home)
+	sessionBrainDir := resolveSessionBrainDir(appDataDir, in.ConversationID, home)
+
+	if argCWD != "" {
+		resolvedArgCWD := resolveCandidatePath(argCWD, home, effectiveCWD)
+		inAllowedCWD := (wsRoot != "" && isWithinDir(resolvedArgCWD, wsRoot)) ||
+			(sessionBrainDir != "" && isWithinDir(resolvedArgCWD, sessionBrainDir))
+		if !inAllowedCWD {
+			return false, ""
+		}
+		effectiveCWD = resolvedArgCWD
+	}
+
+	preInput := PreToolUseInput{
+		ConversationID: strings.TrimSpace(in.ConversationID),
+		CWD:            effectiveCWD,
+		ToolCall: PreToolUseCall{
+			Name: toolName,
+			Args: rawArgs,
+		},
+	}
+
+	// Gate 1 (mandatory fail-closed): must pass the full deterministic worker PreToolUse engine first.
+	if v := EvaluateWorker(preInput, wcfg); v.Decision != DecisionAllow {
+		return false, ""
+	}
+
+	cwd := effectiveCWD
+
+	inSafeReadTarget := func(p string) bool {
+		resolved := resolveCandidatePath(p, home, cwd)
+		if resolved == "" {
+			return false
+		}
+		if wsRoot != "" && isWithinDir(resolved, wsRoot) {
+			return true
+		}
+		if sessionBrainDir != "" && isWithinDir(resolved, sessionBrainDir) {
+			return true
+		}
+		return isWorkerReadableAllowlistedPath(p, home, cwd, wcfg.RexBotsHome, appDataDir)
+	}
+
+	inSafeWriteTarget := func(p string) bool {
+		resolved := resolveCandidatePath(p, home, cwd)
+		if resolved == "" {
+			return false
+		}
+		if wsRoot != "" && isWithinDir(resolved, wsRoot) {
+			return true
+		}
+		if sessionBrainDir != "" && isWithinDir(resolved, sessionBrainDir) {
+			return true
+		}
+		return false
+	}
+
+	// Category (a): read-only file tools targeting strictly allowlisted paths.
+	if _, isRead := readFileTools[toolName]; isRead {
+		paths := extractPathArgs(rawArgs)
+		if len(paths) == 0 {
+			return false, ""
+		}
+		for _, p := range paths {
+			if !inSafeReadTarget(p) {
+				return false, ""
+			}
+		}
+		return true, "safe read-only access within worker allowlist"
+	}
+
+	// Category (b): file write/edit tools strictly within worktree or current session brain.
+	if _, isWrite := writeFileTools[toolName]; isWrite {
+		paths := extractPathArgs(rawArgs)
+		if len(paths) == 0 {
+			return false, ""
+		}
+		for _, p := range paths {
+			if !inSafeWriteTarget(p) {
+				return false, ""
+			}
+		}
+		return true, "safe file edit within worktree or session brain"
+	}
+
+	// Category (c): shell commands strictly within the provably safe command allowlist.
+	if toolName == "run_command" || toolName == "bash" || toolName == "shell" {
+		cmd := strings.TrimSpace(extractCommandArg(rawArgs))
+		if cmd == "" {
+			return false, ""
+		}
+		if isAutoAllowSafeWorkerCommand(cmd, home, cwd, wsRoot, sessionBrainDir, wcfg.RexBotsHome, appDataDir) {
+			return true, "safe worker command within auto-allow policy"
+		}
+		return false, ""
+	}
+
+	// Category (d): fail-closed on all unknown tools.
+	return false, ""
+}
+
+func isAutoAllowSafeWorkerCommand(cmd, home, cwd, wsRoot, sessionBrainDir, rexBotsHome, appDataDir string) bool {
+	segs := parseShellSegments(cmd)
+	if len(segs) == 0 {
+		return false
+	}
+
+	isSafeRedirect := func(target string) bool {
+		if target == "/dev/null" {
+			return true
+		}
+		resolved := resolveCandidatePath(target, home, cwd)
+		if resolved == "" {
+			return false
+		}
+		if wsRoot != "" && isWithinDir(resolved, wsRoot) {
+			return true
+		}
+		return sessionBrainDir != "" && isWithinDir(resolved, sessionBrainDir)
+	}
+
+	isSafeReadArg := func(tok string) bool {
+		resolved := resolveCandidatePath(tok, home, cwd)
+		if resolved == "" {
+			return false
+		}
+		if wsRoot != "" && isWithinDir(resolved, wsRoot) {
+			return true
+		}
+		if sessionBrainDir != "" && isWithinDir(resolved, sessionBrainDir) {
+			return true
+		}
+		return isWorkerReadableAllowlistedPath(tok, home, cwd, rexBotsHome, appDataDir)
+	}
+
+	for _, seg := range segs {
+		if !isAutoAllowSafeSegment(seg, home, cwd, wsRoot, sessionBrainDir, isSafeRedirect, isSafeReadArg) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAutoAllowSafeSegment(
+	seg shellSegment,
+	home, cwd, wsRoot, sessionBrainDir string,
+	isSafeRedirect func(string) bool,
+	isSafeReadArg func(string) bool,
+) bool {
+	for _, r := range seg.redirects {
+		if !isSafeRedirect(r) {
+			return false
+		}
+	}
+	if len(seg.tokens) == 0 {
+		return false
+	}
+	if hasUnsafeLeadingEnv(seg.tokens) {
+		return false
+	}
+	args := stripLeadingWrappers(seg.tokens)
+	if len(args) == 0 {
+		return false
+	}
+	cmdName := filepath.Base(args[0])
+	rest := args[1:]
+
+	switch cmdName {
+	case "git":
+		return wsRoot != "" && isAutoAllowSafeGit(rest, home, cwd, wsRoot)
+	case "go":
+		return wsRoot != "" && isAutoAllowSafeGo(rest, home, cwd, wsRoot, sessionBrainDir)
+	case "npm", "pnpm", "yarn", "bun":
+		return wsRoot != "" && isAutoAllowSafeNodePM(rest, home, cwd, wsRoot)
+	case "cargo":
+		return wsRoot != "" && isAutoAllowSafeCargo(rest, home, cwd, wsRoot)
+	case "make":
+		return wsRoot != "" && isAutoAllowSafeMake(rest, home, cwd, wsRoot)
+	case "pytest", "vitest", "jest", "tsc", "eslint", "ruff", "mypy", "golangci-lint", "gofmt":
+		return wsRoot != "" && allPathArgsWithin(rest, home, cwd, wsRoot, sessionBrainDir)
+	case "python", "python3", "node", "sh", "bash", "zsh":
+		return isAutoAllowSessionBrainScript(cmdName, rest, home, cwd, sessionBrainDir, isSafeReadArg)
+	case "grep", "rg":
+		if wsRoot == "" && sessionBrainDir == "" {
+			return false
+		}
+		return isAutoAllowSafeGrep(rest, isSafeReadArg)
+	case "ls", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "stat", "file", "which", "true", "diff":
+		if wsRoot == "" && sessionBrainDir == "" {
+			return false
+		}
+		for _, tok := range rest {
+			for _, cand := range extractPathCandidatesFromToken(tok) {
+				if strings.HasPrefix(cand, "-") {
+					continue
+				}
+				if looksLikePathToken(cand) && !isSafeReadArg(cand) {
+					return false
+				}
+			}
+		}
+		return true
+	case "find":
+		if wsRoot == "" && sessionBrainDir == "" {
+			return false
+		}
+		for _, tok := range rest {
+			switch tok {
+			case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fprint0", "-fls":
+				return false
+			}
+			for _, cand := range extractPathCandidatesFromToken(tok) {
+				if strings.HasPrefix(cand, "-") {
+					continue
+				}
+				if looksLikePathToken(cand) && !isSafeReadArg(cand) {
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// isAutoAllowSafeGrep validates grep/rg arguments so regex patterns containing '/'
+// (e.g. `grep -E "https://example.com|foo"`) are not misclassified as out-of-bounds paths,
+// while strictly checking all file-reading flags (-f, --file, --exclude-from, --ignore-file)
+// and positional file targets against isSafeReadArg.
+func isAutoAllowSafeGrep(args []string, isSafeReadArg func(string) bool) bool {
+	hasExplicitPattern := false
+	seenPositionalPattern := false
+	endOpts := false
+
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if !endOpts && tok == "--" {
+			endOpts = true
+			continue
+		}
+		if !endOpts && strings.HasPrefix(tok, "-") && tok != "-" {
+			switch tok {
+			case "-e", "--regexp":
+				hasExplicitPattern = true
+				i++ // skip regex value
+				continue
+			case "-f", "--file", "--exclude-from", "--include-from", "--ignore-file":
+				if tok == "-f" || tok == "--file" {
+					hasExplicitPattern = true
+				}
+				if i+1 >= len(args) {
+					return false
+				}
+				i++
+				if !isSafeReadArg(args[i]) {
+					return false
+				}
+				continue
+			case "-A", "-B", "-C", "-m", "--max-count", "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not", "--max-depth":
+				i++ // value is non-path option argument
+				continue
+			}
+			if strings.HasPrefix(tok, "--regexp=") {
+				hasExplicitPattern = true
+				continue
+			}
+			if strings.HasPrefix(tok, "--file=") || strings.HasPrefix(tok, "--exclude-from=") ||
+				strings.HasPrefix(tok, "--include-from=") || strings.HasPrefix(tok, "--ignore-file=") {
+				if strings.HasPrefix(tok, "--file=") {
+					hasExplicitPattern = true
+				}
+				val := tok[strings.IndexByte(tok, '=')+1:]
+				if !isSafeReadArg(val) {
+					return false
+				}
+				continue
+			}
+			if strings.HasPrefix(tok, "-e") && len(tok) > 2 {
+				hasExplicitPattern = true
+				continue
+			}
+			if strings.HasPrefix(tok, "-f") && len(tok) > 2 {
+				hasExplicitPattern = true
+				val := strings.TrimPrefix(tok[2:], "=")
+				if !isSafeReadArg(val) {
+					return false
+				}
+				continue
+			}
+			for _, cand := range extractPathCandidatesFromToken(tok) {
+				if strings.HasPrefix(cand, "-") {
+					continue
+				}
+				if looksLikePathToken(cand) && !isSafeReadArg(cand) {
+					return false
+				}
+			}
+			continue
+		}
+		if !hasExplicitPattern && !seenPositionalPattern {
+			// First positional argument is the search pattern, not a file path.
+			seenPositionalPattern = true
+			continue
+		}
+		if looksLikePathToken(tok) && !isSafeReadArg(tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasUnsafeLeadingEnv(tokens []string) bool {
+	checkVar := func(tok string) bool {
+		k, _, ok := strings.Cut(tok, "=")
+		if !ok {
+			return false
+		}
+		ku := strings.ToUpper(k)
+		// Explicitly allow harmless non-interactive Git terminal flag.
+		if ku == "GIT_TERMINAL_PROMPT" {
+			return false
+		}
+		switch ku {
+		case "PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "PS4", "NODE_OPTIONS",
+			"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "BROWSER", "EDITOR", "VISUAL", "PAGER":
+			return true
+		}
+		for _, prefix := range []string{"LD_", "DYLD_", "GIT_", "PERL", "RUBY", "PYTHON"} {
+			if strings.HasPrefix(ku, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+		if isEnvAssignment(tok) {
+			if checkVar(tok) {
+				return true
+			}
+			i++
+			continue
+		}
+		base := filepath.Base(tok)
+		switch base {
+		case "command", "exec", "nohup", "time":
+			i++
+			continue
+		case "env":
+			i++
+			for i < len(tokens) {
+				if isEnvAssignment(tokens[i]) {
+					if checkVar(tokens[i]) {
+						return true
+					}
+					i++
+					continue
+				}
+				if tokens[i] == "-u" && i+1 < len(tokens) {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(tokens[i], "-") {
+					i++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		break
+	}
+	return false
+}
+
+func allPathArgsWithin(args []string, home, cwd, wsRoot, sessionBrainDir string) bool {
+	inAllowed := func(raw string) bool {
+		if raw == "/dev/null" {
+			return true
+		}
+		resolved := resolveCandidatePath(raw, home, cwd)
+		if resolved == "" {
+			return false
+		}
+		if wsRoot != "" && isWithinDir(resolved, wsRoot) {
+			return true
+		}
+		return sessionBrainDir != "" && isWithinDir(resolved, sessionBrainDir)
+	}
+	for _, tok := range args {
+		for _, cand := range extractPathCandidatesFromToken(tok) {
+			if strings.HasPrefix(cand, "-") {
+				continue
+			}
+			if looksLikePathToken(cand) && !inAllowed(cand) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func looksLikePathToken(tok string) bool {
+	return strings.HasPrefix(tok, "/") ||
+		strings.HasPrefix(tok, "~") ||
+		strings.HasPrefix(tok, "$HOME") ||
+		strings.HasPrefix(tok, "${HOME}") ||
+		strings.HasPrefix(tok, "../") ||
+		tok == ".." ||
+		strings.ContainsRune(tok, '/')
+}
+
+func isAutoAllowSafeGit(args []string, home, cwd, wsRoot string) bool {
+	// Verify global flags before subcommand: reject arbitrary config/exec injection
+	// (-c, --config-env, --exec-path) and keep -C/--work-tree/--git-dir inside wsRoot.
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || !strings.HasPrefix(a, "-") {
+			break
+		}
+		if a == "-c" || a == "--config-env" || a == "--exec-path" ||
+			strings.HasPrefix(a, "-c") || strings.HasPrefix(a, "--config-env=") || strings.HasPrefix(a, "--exec-path=") {
+			return false
+		}
+		if (a == "-C" || a == "--work-tree" || a == "--git-dir") && i+1 < len(args) {
+			resolved := resolveCandidatePath(args[i+1], home, cwd)
+			if resolved == "" || !isWithinDir(resolved, wsRoot) {
+				return false
+			}
+			i++
+		} else if strings.HasPrefix(a, "-C") && len(a) > 2 {
+			val := strings.TrimPrefix(a[2:], "=")
+			resolved := resolveCandidatePath(val, home, cwd)
+			if resolved == "" || !isWithinDir(resolved, wsRoot) {
+				return false
+			}
+		} else if strings.HasPrefix(a, "--work-tree=") || strings.HasPrefix(a, "--git-dir=") {
+			val := a[strings.IndexByte(a, '=')+1:]
+			resolved := resolveCandidatePath(val, home, cwd)
+			if resolved == "" || !isWithinDir(resolved, wsRoot) {
+				return false
+			}
+		} else if a == "--namespace" || a == "--super-prefix" {
+			i++
+		}
+	}
+
+	sub, subArgs, ok := extractGitSubcommand(args)
+	if !ok {
+		return false
+	}
+	for _, a := range subArgs {
+		if a == "--upload-pack" || strings.HasPrefix(a, "--upload-pack=") ||
+			a == "--exec" || strings.HasPrefix(a, "--exec=") ||
+			a == "--ext-diff" || a == "--no-index" ||
+			a == "--output" || strings.HasPrefix(a, "--output=") {
+			return false
+		}
+	}
+	switch sub {
+	case "status", "diff", "log", "show", "rev-parse", "fetch", "ls-files", "ls-tree",
+		"symbolic-ref", "describe", "shortlog", "blame", "merge-base", "check-ignore":
+		return true
+	case "branch":
+		// Read-only listing flags only; reject branch deletion/renaming/creation.
+		for _, a := range subArgs {
+			switch a {
+			case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--list", "--show-current", "--merged", "--no-merged", "--contains":
+				continue
+			default:
+				return false
+			}
+		}
+		return true
+	case "worktree":
+		return len(subArgs) > 0 && subArgs[0] == "list"
+	case "merge":
+		return isFastForwardOnlyMerge(subArgs)
+	default:
+		return false
+	}
+}
+
+func isAutoAllowSafeGo(args []string, home, cwd, wsRoot, sessionBrainDir string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	outputAllowed := func(raw string) bool {
+		if raw == "" {
+			return false
+		}
+		if raw == "/dev/null" {
+			return true
+		}
+		resolved := resolveCandidatePath(raw, home, cwd)
+		if resolved == "" {
+			return false
+		}
+		if wsRoot != "" && isWithinDir(resolved, wsRoot) {
+			return true
+		}
+		return sessionBrainDir != "" && isWithinDir(resolved, sessionBrainDir)
+	}
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "-exec" || strings.HasPrefix(a, "-exec=") ||
+			a == "-toolexec" || strings.HasPrefix(a, "-toolexec=") {
+			return false
+		}
+		if a == "-o" {
+			if i+1 >= len(args) || !outputAllowed(args[i+1]) {
+				return false
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-o") && len(a) > 2 {
+			val := strings.TrimPrefix(a[2:], "=")
+			if !outputAllowed(val) {
+				return false
+			}
+			continue
+		}
+	}
+	if !allPathArgsWithin(args[1:], home, cwd, wsRoot, sessionBrainDir) {
+		return false
+	}
+	switch args[0] {
+	case "test", "vet", "build", "list", "fmt", "doc", "env", "version":
+		return true
+	case "mod":
+		return len(args) >= 2 && (args[1] == "verify" || args[1] == "graph" || args[1] == "why")
+	default:
+		return false
+	}
+}
+
+func isAutoAllowSafeNodePM(args []string, home, cwd, wsRoot string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for _, a := range args {
+		if a == "--prefix" || strings.HasPrefix(a, "--prefix=") ||
+			a == "-C" || (strings.HasPrefix(a, "-C") && len(a) > 2) ||
+			a == "--dir" || strings.HasPrefix(a, "--dir=") {
+			return false
+		}
+	}
+	if !allPathArgsWithin(args[1:], home, cwd, wsRoot, "") {
+		return false
+	}
+	switch args[0] {
+	case "test", "lint", "typecheck", "check", "build", "fmt", "format":
+		return true
+	case "run":
+		if len(args) < 2 {
+			return false
+		}
+		script := strings.ToLower(strings.TrimSpace(args[1]))
+		switch script {
+		case "test", "lint", "typecheck", "check", "build", "fmt", "format", "vet", "ci", "unit", "test:unit", "type-check":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func isAutoAllowSafeCargo(args []string, home, cwd, wsRoot string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if !allPathArgsWithin(args[1:], home, cwd, wsRoot, "") {
+		return false
+	}
+	switch args[0] {
+	case "test", "check", "clippy", "build", "fmt", "doc", "metadata":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAutoAllowSafeMake(args []string, home, cwd, wsRoot string) bool {
+	hasTarget := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-C" || a == "-f" || a == "--file" || a == "--makefile" || a == "--directory" {
+			if i+1 >= len(args) {
+				return false
+			}
+			resolved := resolveCandidatePath(args[i+1], home, cwd)
+			if resolved == "" || !isWithinDir(resolved, wsRoot) {
+				return false
+			}
+			i++
+			continue
+		}
+		if (strings.HasPrefix(a, "-C") || strings.HasPrefix(a, "-f")) && len(a) > 2 {
+			val := strings.TrimPrefix(a[2:], "=")
+			resolved := resolveCandidatePath(val, home, cwd)
+			if resolved == "" || !isWithinDir(resolved, wsRoot) {
+				return false
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--file=") || strings.HasPrefix(a, "--makefile=") || strings.HasPrefix(a, "--directory=") {
+			val := a[strings.IndexByte(a, '=')+1:]
+			resolved := resolveCandidatePath(val, home, cwd)
+			if resolved == "" || !isWithinDir(resolved, wsRoot) {
+				return false
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if !allPathArgsWithin([]string{a}, home, cwd, wsRoot, "") {
+				return false
+			}
+			continue
+		}
+		if k, _, ok := strings.Cut(a, "="); ok {
+			ku := strings.ToUpper(strings.TrimSpace(k))
+			if ku == "SHELL" || ku == "MAKE" || ku == "PATH" {
+				return false
+			}
+			if !allPathArgsWithin([]string{a}, home, cwd, wsRoot, "") {
+				return false
+			}
+			continue
+		}
+		hasTarget = true
+		switch strings.ToLower(a) {
+		case "test", "check", "lint", "build", "vet", "fmt", "format", "typecheck":
+		default:
+			return false
+		}
+	}
+	return hasTarget
+}
+
+// isAutoAllowSessionBrainScript returns true iff an interpreter (python3/node/sh)
+// invokes a script file residing strictly within the current session's brain
+// directory, using only strictly allowlisted interpreter flags (no inline code
+// execution or module/preload injection) and no out-of-bounds path arguments.
+func isAutoAllowSessionBrainScript(cmdName string, args []string, home, cwd, sessionBrainDir string, isSafeReadArg func(string) bool) bool {
+	if sessionBrainDir == "" || len(args) == 0 {
+		return false
+	}
+	isAllowedFlag := func(flag string) bool {
+		switch cmdName {
+		case "python", "python3":
+			if !strings.HasPrefix(flag, "-") || strings.HasPrefix(flag, "--") || len(flag) < 2 {
+				return false
+			}
+			for _, ch := range flag[1:] {
+				switch ch {
+				case 'u', 'B', 'E', 's', 'S', 'I', 'O':
+				default:
+					return false
+				}
+			}
+			return true
+		case "sh", "bash", "zsh":
+			if !strings.HasPrefix(flag, "-") || strings.HasPrefix(flag, "--") || len(flag) < 2 {
+				return false
+			}
+			for _, ch := range flag[1:] {
+				switch ch {
+				case 'e', 'u', 'x':
+				default:
+					return false
+				}
+			}
+			return true
+		default:
+			// node and others: reject all interpreter flags (e.g. -e, --eval, -r, --require, --import).
+			return false
+		}
+	}
+
+	scriptArg := ""
+	scriptIdx := -1
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				scriptArg = args[i+1]
+				scriptIdx = i + 1
+			}
+			break
+		}
+		if strings.HasPrefix(a, "-") {
+			if !isAllowedFlag(a) {
+				return false
+			}
+			continue
+		}
+		scriptArg = a
+		scriptIdx = i
+		break
+	}
+	if scriptArg == "" {
+		return false
+	}
+	resolved := resolveCandidatePath(scriptArg, home, cwd)
+	if resolved == "" || !isWithinDir(resolved, sessionBrainDir) {
+		return false
+	}
+	if scriptIdx >= 0 && scriptIdx+1 < len(args) {
+		for _, tok := range args[scriptIdx+1:] {
+			for _, cand := range extractPathCandidatesFromToken(tok) {
+				if strings.HasPrefix(cand, "-") {
+					continue
+				}
+				if looksLikePathToken(cand) && !isSafeReadArg(cand) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // EvaluateChief evaluates Chief's PreToolUse invocation.
@@ -1244,6 +2188,22 @@ func extractCommandArg(raw json.RawMessage) string {
 	return ""
 }
 
+func extractCWDArg(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	for _, key := range []string{"Cwd", "cwd", "WorkingDirectory", "workingDirectory"} {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 func extractPathArgs(raw json.RawMessage) []string {
 	if len(raw) == 0 {
 		return nil
@@ -1413,10 +2373,10 @@ func extractPathCandidatesFromToken(tok string) []string {
 	if idx := strings.IndexByte(tok, '='); idx > 0 && idx+1 < len(tok) {
 		out = append(out, tok[idx+1:])
 	}
-	// Handle attached short-flag paths like -i~/.ssh/id_rsa or -f/Users/x/.aws/creds.
+	// Handle attached short-flag paths like -i~/.ssh/id_rsa, -f/etc/passwd, -f../secret.
 	if len(tok) > 2 && tok[0] == '-' && tok[1] != '-' {
 		rest := tok[2:]
-		if strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, "~") || strings.HasPrefix(rest, "$HOME") || strings.HasPrefix(rest, "${HOME}") {
+		if looksLikePathToken(rest) {
 			out = append(out, rest)
 		}
 	}

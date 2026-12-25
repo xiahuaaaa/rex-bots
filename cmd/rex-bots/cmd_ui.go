@@ -2,11 +2,22 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 
+	"rex-bots/internal/config"
+	"rex-bots/internal/rexbridge"
 	"rex-bots/internal/tui"
 )
+
+type focusBlockFunc func(ctx context.Context, sessionID, blockID string) error
+
+func defaultFocusBlock(ctx context.Context, sessionID, blockID string) error {
+	bridge := rexbridge.NewBridge(rexbridge.BridgeConfig{})
+	return bridge.FocusBlock(ctx, sessionID, blockID)
+}
 
 func (a *app) cmdUI(args []string) error {
 	fs := newFlagSet("ui", a.stderr)
@@ -41,6 +52,7 @@ func (a *app) cmdUI(args []string) error {
 		Dial:         tui.DefaultDialer(sockPath),
 		StatusWriter: statusWriter,
 		Now:          a.now,
+		OpenChief:    a.makeOpenChiefHandler(*autostart),
 	})
 
 	runner := a.runTUIFn
@@ -48,4 +60,56 @@ func (a *app) cmdUI(args []string) error {
 		runner = defaultRunTUI
 	}
 	return runner(model, a.stdin, a.stdout)
+}
+
+func (a *app) makeOpenChiefHandler(autostart bool) func(ctx context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		if autostart {
+			if _, err := a.ensureDaemonRunning(ctx); err != nil {
+				return "", fmt.Errorf("autostart daemon: %w", err)
+			}
+		}
+
+		paths, err := a.resolvePaths()
+		if err != nil {
+			return "", err
+		}
+		wsBin, _, err := resolveRexBinPath("", a.executablePath())
+		if err != nil {
+			return "", err
+		}
+		wsHome := ""
+		if strings.TrimSpace(a.homeDir) != "" || strings.TrimSpace(os.Getenv(config.EnvHome)) != "" {
+			wsHome = paths.Home
+		}
+		wsOpts := rexbridge.BotsWorkspaceOptions{
+			Binary:    wsBin,
+			Home:      wsHome,
+			ChiefHome: paths.ChiefHome,
+		}
+
+		wsFn := a.workspaceFn
+		if wsFn == nil {
+			wsFn = defaultEnsureWorkspace
+		}
+		res, err := wsFn(ctx, wsOpts, false)
+		if err != nil {
+			return "", fmt.Errorf("ensure bots workspace: %w", err)
+		}
+
+		if res.SessionID != "" && res.ChiefBlockID != "" {
+			focusFn := a.focusBlockFn
+			if focusFn == nil {
+				focusFn = defaultFocusBlock
+			}
+			if err := focusFn(ctx, res.SessionID, res.ChiefBlockID); err != nil {
+				return "", fmt.Errorf("focus Chief pane: %w", err)
+			}
+			if res.Created {
+				return "Opened and focused Chief pane", nil
+			}
+			return "Focused Chief pane", nil
+		}
+		return "Chief pane ready", nil
+	}
 }

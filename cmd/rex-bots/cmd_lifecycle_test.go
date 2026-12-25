@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"rex-bots/internal/config"
 	"rex-bots/internal/rexbridge"
 	"rex-bots/internal/tui"
@@ -425,4 +426,105 @@ func TestDownRefusesNonRexBotsPIDAndCleansStalePID(t *testing.T) {
 			t.Fatalf("unexpected dry-run up result: %+v err=%v", res, err)
 		}
 	})
+}
+
+func TestCmdUI_OpenChiefCallbackWiring(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "rb-ui-chief")
+	sockPath := makeShortTempSock(t)
+
+	// Start a real isolated background daemon so autostart=true succeeds without mocking IPC.
+	var spawnedPIDs []int
+	cleanupPIDs(t, &spawnedPIDs)
+	spawner := testDaemonSpawner(t, &spawnedPIDs)
+
+	var (
+		gotWSOpts      rexbridge.BotsWorkspaceOptions
+		focusedSession string
+		focusedBlock   string
+		focusCalls     int
+		wsCreated      = true
+		wsChiefBlock   = "blk_chief_42"
+	)
+
+	var capturedModel tui.Model
+	a, _, stderr := newTestApp(t, home, sockPath, "")
+	a.autostart = true
+	a.spawnDaemonFn = spawner
+	a.workspaceFn = func(_ context.Context, opts rexbridge.BotsWorkspaceOptions, _ bool) (rexbridge.BotsWorkspaceResult, error) {
+		gotWSOpts = opts
+		return rexbridge.BotsWorkspaceResult{
+			SessionID:    "sess_bots_99",
+			SessionLabel: "bots",
+			WindowID:     "win_1",
+			BoardBlockID: "blk_board_1",
+			ChiefBlockID: wsChiefBlock,
+			Created:      wsCreated,
+		}, nil
+	}
+	a.focusBlockFn = func(_ context.Context, sessionID, blockID string) error {
+		focusCalls++
+		focusedSession = sessionID
+		focusedBlock = blockID
+		return nil
+	}
+	a.runTUIFn = func(m tui.Model, _ io.Reader, _ io.Writer) error {
+		capturedModel = m
+		return nil
+	}
+
+	if code := a.run([]string{"ui", "--no-osc7501"}); code != 0 {
+		t.Fatalf("ui exit=%d stderr=%s", code, stderr.String())
+	}
+	if len(spawnedPIDs) != 1 {
+		t.Fatalf("expected daemon autostarted once, got %d", len(spawnedPIDs))
+	}
+
+	// Simulate pressing 'c' inside the live Bubble Tea model to ensure + focus Chief pane.
+	nextModel, cmd := capturedModel.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if cmd == nil {
+		t.Fatal("expected async tea.Cmd from pressing 'c'")
+	}
+	msg := cmd()
+	updatedModel, _ := nextModel.Update(msg)
+
+	if gotWSOpts.Home != home || gotWSOpts.ChiefHome != filepath.Join(home, "chief-home") {
+		t.Fatalf("unexpected BotsWorkspaceOptions passed from OpenChief: %+v", gotWSOpts)
+	}
+	if focusCalls != 1 || focusedSession != "sess_bots_99" || focusedBlock != "blk_chief_42" {
+		t.Fatalf("expected FocusBlock(sess_bots_99, blk_chief_42), got calls=%d (%q, %q)", focusCalls, focusedSession, focusedBlock)
+	}
+	if view := updatedModel.View(); !strings.Contains(view, "Opened and focused Chief pane") {
+		t.Fatalf("expected status banner confirming opened & focused Chief pane, view:\n%s", view)
+	}
+
+	// Second press when Chief already existed -> Focused Chief pane.
+	wsCreated = false
+	nextModel2, cmd2 := updatedModel.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	if cmd2 == nil {
+		t.Fatal("expected async tea.Cmd on second 'c' press")
+	}
+	updatedModel2, _ := nextModel2.Update(cmd2())
+	if focusCalls != 2 {
+		t.Fatalf("expected second FocusBlock call, got %d", focusCalls)
+	}
+	if view := updatedModel2.View(); !strings.Contains(view, "Focused Chief pane") {
+		t.Fatalf("expected status banner 'Focused Chief pane', view:\n%s", view)
+	}
+
+	// When ChiefBlockID is empty, FocusBlock is skipped and returns "Chief pane ready".
+	wsChiefBlock = ""
+	nextModel3, cmd3 := updatedModel2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	updatedModel3, _ := nextModel3.Update(cmd3())
+	if focusCalls != 2 {
+		t.Fatalf("FocusBlock must not be called when ChiefBlockID is empty, got %d", focusCalls)
+	}
+	if view := updatedModel3.View(); !strings.Contains(view, "Chief pane ready") {
+		t.Fatalf("expected status banner 'Chief pane ready', view:\n%s", view)
+	}
+
+	// Clean up background daemon.
+	aDown, _, errDown := newTestApp(t, home, sockPath, "")
+	if code := aDown.run([]string{"down"}); code != 0 {
+		t.Fatalf("down cleanup failed exit=%d stderr=%s", code, errDown.String())
+	}
 }

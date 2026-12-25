@@ -2,14 +2,31 @@ package guard
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
-// RunPreToolUseHook reads an agy PreToolUse JSON payload from r, evaluates it
-// with eval, and writes a strict protojson-compatible decision JSON object to w.
+// RunPreToolUseHook reads an agy hook JSON payload from r, handles SessionStart
+// (pinning chief-home/.conversation-id when applicable and emitting "{}"), or
+// evaluates PreToolUse with eval and writes a strict protojson-compatible
+// decision JSON object to w.
 func RunPreToolUseHook(r io.Reader, w io.Writer, eval func(PreToolUseInput) Verdict) error {
+	return runHook(r, w, "", eval)
+}
+
+// RunChiefHook runs Chief's lifecycle hook evaluator (both SessionStart auto-pinning
+// for chiefHome/.conversation-id and PreToolUse policy enforcement).
+func RunChiefHook(r io.Reader, w io.Writer, cfg ChiefPolicyConfig) error {
+	return runHook(r, w, cfg.ChiefHome, func(in PreToolUseInput) Verdict {
+		return EvaluateChief(in, cfg)
+	})
+}
+
+func runHook(r io.Reader, w io.Writer, chiefHome string, eval func(PreToolUseInput) Verdict) error {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		_ = writeHookOutput(w, HookOutput{
@@ -28,6 +45,15 @@ func RunPreToolUseHook(r io.Reader, w io.Writer, eval func(PreToolUseInput) Verd
 		return err
 	}
 
+	if strings.EqualFold(strings.TrimSpace(input.HookEventName), "SessionStart") {
+		targetChiefHome := resolveSessionStartChiefHome(chiefHome, input)
+		if targetChiefHome != "" {
+			_, _ = PinChiefConversationIDIfEmpty(targetChiefHome, input.ConversationID, input.ParentConversationID)
+		}
+		_, wErr := w.Write([]byte("{}\n"))
+		return wErr
+	}
+
 	var verdict Verdict
 	if eval != nil {
 		verdict = eval(input)
@@ -39,6 +65,119 @@ func RunPreToolUseHook(r io.Reader, w io.Writer, eval func(PreToolUseInput) Verd
 	}
 
 	return writeHookOutput(w, verdict.ToHookOutput())
+}
+
+func resolveSessionStartChiefHome(explicitChiefHome string, input PreToolUseInput) string {
+	if ch := strings.TrimSpace(explicitChiefHome); ch != "" {
+		return ch
+	}
+	if envCH := strings.TrimSpace(os.Getenv("REX_BOTS_CHIEF_HOME")); envCH != "" {
+		return envCH
+	}
+	// Best-effort fallback when RunPreToolUseHook is invoked directly without explicit chiefHome:
+	// accept cwd or workspacePaths[0] only if it hosts Chief's guard script.
+	candidates := make([]string, 0, 1+len(input.WorkspacePaths))
+	if c := strings.TrimSpace(input.CWD); c != "" {
+		candidates = append(candidates, c)
+	}
+	candidates = append(candidates, input.WorkspacePaths...)
+	for _, dir := range candidates {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".agents", "rexbots-chief-guard.sh")); err == nil {
+			return dir
+		}
+	}
+	return ""
+}
+
+// PinChiefConversationIDIfEmpty atomically persists conversationID into
+// <chiefHome>/.conversation-id (mode 0600) iff:
+//   - parentConversationID is empty (never let native subagents overwrite Chief's session),
+//   - conversationID is a canonical hex UUID, and
+//   - <chiefHome>/.conversation-id does not exist or is blank.
+func PinChiefConversationIDIfEmpty(chiefHome, conversationID, parentConversationID string) (bool, error) {
+	if strings.TrimSpace(parentConversationID) != "" {
+		return false, nil
+	}
+	cid := strings.ToLower(strings.TrimSpace(conversationID))
+	if !IsValidUUID(cid) {
+		return false, nil
+	}
+	ch := strings.TrimSpace(chiefHome)
+	if ch == "" {
+		return false, nil
+	}
+	if err := os.MkdirAll(ch, 0o700); err != nil {
+		return false, err
+	}
+
+	convFile := filepath.Join(ch, ChiefConversationIDFileName)
+	fileExists := false
+	if info, err := os.Lstat(convFile); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("guard: refusing to write symlink at %s", convFile)
+		}
+		fileExists = true
+		raw, rErr := os.ReadFile(convFile)
+		if rErr != nil {
+			return false, rErr
+		}
+		if IsValidUUID(strings.TrimSpace(string(raw))) {
+			// Already pinned to a valid UUID; never overwrite.
+			return false, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+
+	tmp, err := os.CreateTemp(ch, "."+ChiefConversationIDFileName+".tmp-*")
+	if err != nil {
+		return false, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return false, err
+	}
+	if _, err := tmp.WriteString(cid + "\n"); err != nil {
+		cleanup()
+		return false, err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+
+	if !fileExists {
+		// Atomic create-only link prevents clobbering a concurrent writer.
+		err := os.Link(tmpPath, convFile)
+		_ = os.Remove(tmpPath)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	}
+
+	// Replace empty placeholder file atomically.
+	if err := os.Rename(tmpPath, convFile); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, err
+	}
+	return true, nil
 }
 
 func writeHookOutput(w io.Writer, out HookOutput) error {
@@ -66,7 +205,8 @@ type hookMatcherGroup struct {
 }
 
 type namedHookSpec struct {
-	PreToolUse []hookMatcherGroup `json:"PreToolUse"`
+	SessionStart []hookHandlerEntry `json:"SessionStart,omitempty"`
+	PreToolUse   []hookMatcherGroup `json:"PreToolUse"`
 }
 
 // RenderWorkerHooksJSON renders a workspace-local .agents/hooks.json that runs
@@ -100,23 +240,23 @@ func RenderWorkerHooksJSON(scriptCommand string) ([]byte, error) {
 }
 
 // RenderChiefHooksJSON renders chief-home/.agents/hooks.json for Chief's
-// PreToolUse guardrail.
+// SessionStart conversation auto-pinning and PreToolUse guardrail.
 func RenderChiefHooksJSON(scriptCommand string) ([]byte, error) {
 	if strings.TrimSpace(scriptCommand) == "" {
 		scriptCommand = "./rexbots-chief-guard.sh"
 	}
+	handler := hookHandlerEntry{
+		Type:    "command",
+		Command: scriptCommand,
+		Timeout: 15,
+	}
 	cfg := map[string]namedHookSpec{
 		"rexbots-chief-guard": {
+			SessionStart: []hookHandlerEntry{handler},
 			PreToolUse: []hookMatcherGroup{
 				{
 					Matcher: "*",
-					Hooks: []hookHandlerEntry{
-						{
-							Type:    "command",
-							Command: scriptCommand,
-							Timeout: 15,
-						},
-					},
+					Hooks:   []hookHandlerEntry{handler},
 				},
 			},
 		},
@@ -218,10 +358,25 @@ rexbots_home = os.path.realpath(os.environ.get("REX_BOTS_GUARD_HOME") or "") if 
 readonly = os.environ.get("REX_BOTS_GUARD_READONLY") == "1"
 home = os.path.realpath(os.path.expanduser("~"))
 
+raw_app_data = (os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or "").strip()
+if not raw_app_data:
+    app_data_dir = os.path.realpath(os.path.join(home, ".gemini", "antigravity-cli"))
+elif raw_app_data.startswith(("~", "$HOME", "${HOME}")) or os.path.isabs(raw_app_data):
+    app_data_dir = os.path.realpath(os.path.expanduser(raw_app_data.replace("${HOME}", home).replace("$HOME", home)))
+else:
+    app_data_dir = os.path.realpath(os.path.join(home, ".gemini", raw_app_data))
+
+conv_id = (payload.get("conversationId") or "").strip().lower()
+session_brain = ""
+if re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', conv_id) and app_data_dir:
+    session_brain = os.path.realpath(os.path.join(app_data_dir, "brain", conv_id))
+
 protected_rel = [".ssh", ".aws", ".gnupg", ".config/rex", ".gemini", ".local/share/rex-bots"]
 protected_roots = [os.path.realpath(os.path.join(home, r)) for r in protected_rel]
 if rexbots_home and rexbots_home not in protected_roots:
     protected_roots.append(rexbots_home)
+if app_data_dir and app_data_dir not in ("/", home) and app_data_dir not in protected_roots:
+    protected_roots.append(app_data_dir)
 
 catastrophic_roots = {
     "/", "/etc", "/private/etc", "/usr", "/bin", "/sbin",
@@ -258,12 +413,10 @@ def is_guard_file(p):
     if not worktree or not p:
         return False
     rp = resolve_p(p)
-    return rp in (
-        os.path.join(worktree, ".agents", "hooks.json"),
-        os.path.join(worktree, ".agents", "rexbots-guard.sh"),
-    )
+    agents_dir = os.path.join(worktree, ".agents")
+    return within(rp, agents_dir)
 
-def is_worker_readable_space_context(p):
+def is_worker_readable_allowlisted(p):
     rp = resolve_p(p)
     if not rp:
         return False
@@ -278,6 +431,26 @@ def is_worker_readable_space_context(p):
             parts = rel.split(os.sep)
             if len(parts) == 2 and parts[0] not in ("", ".", "..") and parts[1] == "context.md":
                 return True
+    if app_data_dir:
+        mcp_dir = os.path.realpath(os.path.join(app_data_dir, "mcp"))
+        if within(rp, mcp_dir):
+            return True
+    brain_root = os.path.realpath(os.path.join(app_data_dir, "brain")) if app_data_dir else ""
+    if brain_root and within(rp, brain_root):
+        return False
+    skill_roots = []
+    if home:
+        skill_roots.append(os.path.realpath(os.path.join(home, ".gemini")))
+    if app_data_dir and app_data_dir not in skill_roots:
+        skill_roots.append(app_data_dir)
+    for sroot in skill_roots:
+        if within(rp, sroot) and rp != sroot:
+            rel = os.path.relpath(rp, sroot)
+            for seg in rel.split(os.sep):
+                if seg == "brain":
+                    break
+                if seg == "skills":
+                    return True
     return False
 
 def hits_protected(p):
@@ -285,6 +458,8 @@ def hits_protected(p):
         return None
     rp = resolve_p(p)
     if worktree and within(rp, worktree):
+        return None
+    if session_brain and within(rp, session_brain):
         return None
     for root in protected_roots:
         if within(rp, root):
@@ -603,7 +778,17 @@ def eval_command(cmd):
             if sub == "push":
                 consider("force_ask", "irreversible remote git push requires confirmation")
             elif sub == "merge":
-                consider("force_ask", "irreversible git merge requires confirmation")
+                has_ff_only = False
+                has_no_ff = False
+                for a in sargs:
+                    if a == "--":
+                        break
+                    if a == "--ff-only":
+                        has_ff_only = True
+                    elif a == "--no-ff":
+                        has_no_ff = True
+                if not (has_ff_only and not has_no_ff):
+                    consider("force_ask", "irreversible git merge requires confirmation")
             elif sub == "rebase":
                 consider("force_ask", "history-rewriting git rebase requires confirmation")
             elif sub == "reset" and "--hard" in sargs:
@@ -758,13 +943,15 @@ if tool in write_tools:
         hit = hits_protected(p)
         if hit:
             emit("force_ask", f"access to protected path {hit} requires confirmation")
-        if worktree and not within(resolve_p(p), worktree):
+        rp = resolve_p(p)
+        in_allowed_write = (worktree and within(rp, worktree)) or (session_brain and within(rp, session_brain))
+        if worktree and not in_allowed_write:
             emit("force_ask", f"write outside worker worktree ({p}) requires confirmation")
     emit("allow", "worker file edit allowed")
 
 if tool in read_tools:
     for p in paths:
-        if is_worker_readable_space_context(p):
+        if is_worker_readable_allowlisted(p):
             continue
         hit = hits_protected(p)
         if hit:
@@ -819,7 +1006,7 @@ exit 0
 `, shellQuote(cfg.ChiefHome), shellQuote(cfg.SpacesDir), shellQuote(cfg.RexBotsHome), shellQuote(chiefGuardPython))
 }
 
-const chiefGuardPython = `import json, os, re, shlex, sys
+const chiefGuardPython = `import json, os, re, shlex, sys, tempfile
 
 def emit(decision, reason):
     sys.stdout.write(json.dumps({"decision": decision, "reason": reason}) + "\n")
@@ -830,12 +1017,56 @@ try:
 except Exception:
     emit("force_ask", "invalid PreToolUse JSON payload")
 
-tc = payload.get("toolCall") or {}
-tool = (tc.get("name") or "").strip().lower()
-args = tc.get("args") or {}
 chief_home = os.path.realpath(os.environ.get("REX_BOTS_CHIEF_HOME") or "") if os.environ.get("REX_BOTS_CHIEF_HOME") else ""
 spaces_dir = os.path.realpath(os.environ.get("REX_BOTS_SPACES_DIR") or "") if os.environ.get("REX_BOTS_SPACES_DIR") else ""
 rexbots_home = os.path.realpath(os.environ.get("REX_BOTS_GUARD_HOME") or "") if os.environ.get("REX_BOTS_GUARD_HOME") else ""
+
+event_name = (payload.get("hookEventName") or "").strip().lower()
+if event_name == "sessionstart":
+    parent_id = (payload.get("parentConversationId") or "").strip()
+    conv_id = (payload.get("conversationId") or "").strip().lower()
+    uuid_re = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+    if not parent_id and chief_home and uuid_re.fullmatch(conv_id):
+        conv_file = os.path.join(chief_home, ".conversation-id")
+        try:
+            exists = os.path.lexists(conv_file)
+            should_write = False
+            if not exists:
+                should_write = True
+            elif not os.path.islink(conv_file):
+                with open(conv_file, "r", encoding="utf-8") as f:
+                    existing = f.read().strip().lower()
+                    if not uuid_re.fullmatch(existing):
+                        should_write = True
+            if should_write:
+                os.makedirs(chief_home, mode=0o700, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix="..conversation-id.tmp-", dir=chief_home)
+                try:
+                    os.fchmod(fd, 0o600)
+                    os.write(fd, (conv_id + "\n").encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if not exists:
+                    try:
+                        os.link(tmp_path, conv_file)
+                    except FileExistsError:
+                        pass
+                    finally:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+                else:
+                    os.replace(tmp_path, conv_file)
+        except Exception:
+            pass
+    sys.stdout.write("{}\n")
+    sys.exit(0)
+
+tc = payload.get("toolCall") or {}
+tool = (tc.get("name") or "").strip().lower()
+args = tc.get("args") or {}
 cwd = payload.get("cwd") or chief_home
 home = os.path.realpath(os.path.expanduser("~"))
 

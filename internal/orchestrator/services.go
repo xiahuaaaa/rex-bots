@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -57,15 +58,35 @@ func (o *Orchestrator) SnapshotGet(ctx context.Context, p ipc.SnapshotParams) (*
 	if err != nil {
 		return nil, err
 	}
+	weightUsed, _ := o.store.ActiveDispatchWeight(ctx)
+	watches, _ := o.store.ListWatches(ctx, store.ListWatchesFilter{SpaceID: p.SpaceID})
+	pendingInbox, _ := o.store.CountPendingChiefInbox(ctx)
+	deadLetters, _ := o.store.CountDeadLetterChiefInbox(ctx)
+	outboxSeq, _ := o.store.LatestOutboxSeq(ctx)
+	quotaSt := o.checkQuotaStatus(ctx)
+	quotaResetsAt := ""
+	if !quotaSt.ResetsAt.IsZero() {
+		quotaResetsAt = quotaSt.ResetsAt.UTC().Format(time.RFC3339)
+	}
 
 	return &ipc.SnapshotResult{
 		Spaces:             spaces,
 		Items:              items,
 		Dispatches:         dispatches,
 		PendingPermissions: pendingPerms,
+		Watches:            watches,
+		PendingChiefInbox:  pendingInbox,
+		DeadLetterCount:    deadLetters,
+		OutboxSeq:          outboxSeq,
 		TodayMetrics:       today,
 		ActiveSlots:        activeSlots,
 		MaxSlots:           o.maxSlots,
+		SlotWeightUsed:     weightUsed,
+		SlotWeightCap:      o.maxWeight,
+		QuotaLow:           quotaSt.Low,
+		QuotaRemainingPct:  quotaSt.RemainingPct,
+		QuotaResetsAt:      quotaResetsAt,
+		QuotaMessage:       quotaSt.Message,
 		HeadEventSeq:       o.hub.HeadSeq(),
 		GeneratedAt:        time.Now().UTC(),
 	}, nil
@@ -141,12 +162,66 @@ func (o *Orchestrator) ItemDecide(ctx context.Context, p ipc.ItemDecideParams) (
 
 		if disp, dErr := o.store.GetDispatch(ctx, resolved.DispatchID); dErr == nil && disp.State == store.DispatchStateBlockedPerm {
 			if updatedDisp, uErr := o.store.UpdateDispatchState(ctx, disp.ID, store.DispatchStateRunning); uErr == nil {
+				o.progress.RecordState(disp.ID, "resumed", "in_progress", fmt.Sprintf("permission %s resolved: %s", resolved.ID, chosenID))
 				o.publishEvent(ipc.EventDispatchUpdated, updatedDisp)
+			}
+		}
+
+		// P2 `[A] Allow similar`: if approved with RememberRule=true and a RuleMatcher is
+		// configured, build a deterministic signature and persist it unless hard-blacklisted.
+		var createdRule *store.PermissionRule
+		if p.RememberRule && (action == "approve" || strings.HasPrefix(strings.ToLower(chosenID), "allow")) && o.ruleMatcher != nil {
+			if disp, dErr := o.store.GetDispatch(ctx, resolved.DispatchID); dErr == nil {
+				var spPolicy store.SpacePermissionPolicy
+				if sp, sErr := o.store.GetSpace(ctx, disp.SpaceID); sErr == nil {
+					spPolicy = sp.PermissionPolicy
+				}
+				homeDir, _ := os.UserHomeDir()
+				cand := o.ruleMatcher.BuildCandidate(PermissionMatchInput{
+					SpaceID:        disp.SpaceID,
+					DispatchID:     disp.ID,
+					SpacePolicy:    spPolicy,
+					HomeDir:        homeDir,
+					RexBotsHome:    o.paths.Home,
+					WorktreeRoot:   effectiveWorkspaceRoot(disp),
+					ConversationID: disp.ConversationID,
+					ToolName:       resolved.ToolName,
+					ToolTitle:      resolved.ToolTitle,
+					ToolArgsJSON:   resolved.ToolArgsJSON,
+				})
+				if cand.Allowed && strings.TrimSpace(cand.Signature) != "" {
+					scope := store.RuleScope(strings.TrimSpace(p.RuleScope))
+					if scope == "" {
+						scope = store.RuleScopeSpace
+					}
+					rParams := store.AddPermissionRuleParams{
+						Scope:     scope,
+						ToolClass: cand.ToolClass,
+						MatchKind: cand.MatchKind,
+						Pattern:   cand.Pattern,
+						Signature: cand.Signature,
+						Decision:  "allow",
+						Reason:    cand.Reason,
+						CreatedBy: "user",
+					}
+					if scope == store.RuleScopeSpace {
+						rParams.SpaceID = disp.SpaceID
+					} else if scope == store.RuleScopeDispatch {
+						rParams.SpaceID = disp.SpaceID
+						rParams.DispatchID = disp.ID
+					}
+					if added, rErr := o.store.AddPermissionRule(ctx, rParams); rErr == nil {
+						createdRule = added
+					}
+				}
 			}
 		}
 
 		// Wake blocked ACP PermissionHandler immediately with chosen optionId.
 		o.wakePermissionWaiter(resolved.ID, chosenID)
+
+		// Cross-client dismissal: cancel any unsent outbox entries tied to this permission.
+		o.dismissOutboxForPermission(ctx, resolved.ID, "user:"+action)
 
 		o.publishEvent(ipc.EventPermissionResolved, resolved)
 		o.publishEvent(ipc.EventItemUpdated, updatedItem)
@@ -155,6 +230,7 @@ func (o *Orchestrator) ItemDecide(ctx context.Context, p ipc.ItemDecideParams) (
 		return &ipc.ItemDecideResult{
 			Item:       updatedItem,
 			Permission: resolved,
+			Rule:       createdRule,
 		}, nil
 	}
 
@@ -180,6 +256,7 @@ func (o *Orchestrator) ItemDecide(ctx context.Context, p ipc.ItemDecideParams) (
 		updated, err = o.store.CancelItem(ctx, curItem.ID, expectedVer, store.ActorUser, strings.TrimSpace(p.ReplyText))
 		if err == nil {
 			o.CleanupItemWorktrees(ctx, updated.ID, true)
+			o.dismissOutboxForItem(ctx, updated.ID, "user:"+action)
 		}
 	case "approve":
 		if curItem.NeedsYouKind == store.NeedsYouCodeReview || curItem.NeedsYouKind == store.NeedsYouPlanReview {
@@ -187,9 +264,13 @@ func (o *Orchestrator) ItemDecide(ctx context.Context, p ipc.ItemDecideParams) (
 			updated, err = o.store.CloseItem(ctx, curItem.ID, expectedVer, store.ActorUser, "approved by user")
 			if err == nil {
 				o.CleanupItemWorktrees(ctx, updated.ID, false)
+				o.dismissOutboxForItem(ctx, updated.ID, "user:approve")
 			}
 		} else {
 			updated, err = o.store.MarkItemSeenActed(ctx, curItem.ID, expectedVer, store.ActorUser, "approve")
+			if err == nil {
+				o.dismissOutboxForItem(ctx, updated.ID, "user:approve")
+			}
 		}
 	case "deny", "select", "reply":
 		decision := action
@@ -200,6 +281,9 @@ func (o *Orchestrator) ItemDecide(ctx context.Context, p ipc.ItemDecideParams) (
 			decision = decision + ": " + strings.TrimSpace(p.ReplyText)
 		}
 		updated, err = o.store.MarkItemSeenActed(ctx, curItem.ID, expectedVer, store.ActorUser, decision)
+		if err == nil {
+			o.dismissOutboxForItem(ctx, updated.ID, "user:"+action)
+		}
 	default:
 		return nil, fmt.Errorf("%w: unsupported item.decide action %q", store.ErrInvalidInput, p.Action)
 	}
@@ -225,15 +309,58 @@ func (o *Orchestrator) SpaceCreate(ctx context.Context, p ipc.SpaceCreateParams)
 		return nil, err
 	}
 
-	// Materialize spaces/<slug>-<id8>/context.md on disk with restrictive permissions.
+	// Materialize fixed 7-section spaces/<slug>-<id8>/context.md on disk with restrictive permissions.
 	absCtxPath := filepath.Join(o.paths.Home, filepath.FromSlash(sp.ContextPath))
-	initial := fmt.Sprintf("# Space: %s (%s)\n\n## Objective\n%s\n", sp.Name, sp.Slug, strings.TrimSpace(sp.Objective))
+	initial := renderInitialSpaceContextMD(sp)
 	if err := config.EnsureFileAtomic(absCtxPath, []byte(initial), config.FilePerm); err != nil {
 		return nil, err
 	}
 
 	o.publishEvent(ipc.EventSpaceUpdated, sp)
 	return sp, nil
+}
+
+func renderInitialSpaceContextMD(sp *store.Space) string {
+	obj := strings.TrimSpace(sp.Objective)
+	if obj == "" {
+		obj = "_(TBD)_"
+	}
+	var repos strings.Builder
+	if len(sp.RepoPaths) == 0 {
+		repos.WriteString("- _(No repository bound yet.)_\n")
+	} else {
+		for _, rp := range sp.RepoPaths {
+			rp = strings.TrimSpace(rp)
+			if rp != "" {
+				repos.WriteString("- " + rp + "\n")
+			}
+		}
+		if repos.Len() == 0 {
+			repos.WriteString("- _(No repository bound yet.)_\n")
+		}
+	}
+	return fmt.Sprintf(`# Space: %s (%s)
+
+## 1. Objective
+%s
+
+## 2. Scope & Repos
+%s
+## 3. Decided (Locked)
+- _(Record only confirmed decisions here; never mix with tentative discussions.)_
+
+## 4. Discussed (Not Locked)
+- _(Record open options, trade-offs, and unconfirmed ideas here.)_
+
+## 5. Current Progress
+- Space initialized.
+
+## 6. Open Questions
+- _(None yet.)_
+
+## 7. Verification & Risks
+- _(Track tests, zero-token machine checks, review verdicts, and rollback risks.)_
+`, sp.Name, sp.Slug, obj, repos.String())
 }
 
 func (o *Orchestrator) SpaceList(ctx context.Context, p ipc.SpaceListParams) (*ipc.SpaceListResult, error) {
@@ -364,6 +491,7 @@ func (o *Orchestrator) ItemClose(ctx context.Context, p ipc.ItemCloseParams) (*s
 	// Clean up finished worktree checkouts for the closed item while keeping
 	// branches available for git history / review unless canceled.
 	o.CleanupItemWorktrees(ctx, closed.ID, false)
+	o.dismissOutboxForItem(ctx, closed.ID, "chief:close")
 	o.publishEvent(ipc.EventItemUpdated, closed)
 	o.refreshRexStatus(ctx)
 	return closed, nil

@@ -52,11 +52,19 @@ func (m *mockBackend) SnapshotGet(_ context.Context, p SnapshotParams) (*Snapsho
 		summary = m.largePayload
 	}
 	return &SnapshotResult{
-		Spaces: []store.Space{{ID: "sp_1", Slug: "auth", Name: "Auth", Objective: summary}},
-		Items: []store.Item{{ID: "it_1", SpaceID: "sp_1", Title: "T1", Status: store.ItemStatusNeedsYou}},
-		ActiveSlots: 2,
-		MaxSlots:    4,
-		GeneratedAt: time.Now().UTC(),
+		Spaces:            []store.Space{{ID: "sp_1", Slug: "auth", Name: "Auth", Objective: summary}},
+		Items:             []store.Item{{ID: "it_1", SpaceID: "sp_1", Title: "T1", Status: store.ItemStatusNeedsYou}},
+		ActiveSlots:       2,
+		MaxSlots:          4,
+		SlotWeightUsed:    3,
+		SlotWeightCap:     8,
+		DeadLetterCount:   1,
+		OutboxSeq:         42,
+		QuotaLow:          true,
+		QuotaRemainingPct: 15,
+		QuotaResetsAt:     "2026-12-25T12:00:00Z",
+		QuotaMessage:      "Quota 15% (<20%): background paused",
+		GeneratedAt:       time.Now().UTC(),
 	}, nil
 }
 
@@ -94,6 +102,28 @@ func (m *mockBackend) DispatchOpenLeaf(_ context.Context, p DispatchOpenLeafPara
 		Mode:       p.Mode,
 		Verdict:    "approved",
 		TargetPath: p.Path,
+	}, nil
+}
+
+func (m *mockBackend) DispatchProgress(_ context.Context, p DispatchProgressParams) (*DispatchProgressResult, error) {
+	m.record("dispatch.progress")
+	if p.DispatchID == "missing" {
+		return nil, store.ErrNotFound
+	}
+	return &DispatchProgressResult{
+		Dispatch:  &store.Dispatch{ID: p.DispatchID, State: store.DispatchStateRunning},
+		StepCount: 3,
+		DiffStat:  "2 files changed, 10 insertions(+)",
+		Events: []DispatchProgressEvent{
+			{
+				Seq:        1,
+				Timestamp:  time.Now().UTC(),
+				DispatchID: p.DispatchID,
+				Kind:       "tool_call",
+				Title:      "read_file: main.go",
+				Status:     "completed",
+			},
+		},
 	}, nil
 }
 
@@ -162,7 +192,14 @@ func (m *mockBackend) ItemList(_ context.Context, _ ItemListParams) (*ItemListRe
 
 func (m *mockBackend) DispatchStart(_ context.Context, p DispatchStartParams) (*store.Dispatch, error) {
 	m.record("dispatch.start")
-	return &store.Dispatch{ID: "dsp_1", ItemID: p.ItemID, Role: p.Role, State: store.DispatchStateRunning}, nil
+	return &store.Dispatch{
+		ID:              "dsp_1",
+		ItemID:          p.ItemID,
+		Role:            p.Role,
+		WorkspaceMode:   p.WorkspaceMode,
+		VerbatimRequest: p.VerbatimRequest,
+		State:           store.DispatchStateRunning,
+	}, nil
 }
 
 func (m *mockBackend) DispatchReview(_ context.Context, p DispatchReviewParams) (*DispatchReviewResult, error) {
@@ -218,6 +255,134 @@ func (m *mockBackend) ChiefStream(_ context.Context, _ ChiefStreamParams) (*Chie
 	m.record("chief.stream")
 	// Return empty SubscriptionID so Server binds EventChiefStream automatically.
 	return &ChiefStreamResult{}, nil
+}
+
+func (m *mockBackend) ItemMerge(_ context.Context, p ItemMergeParams) (*ItemMergeResult, error) {
+	m.record("item.merge")
+	return &ItemMergeResult{Item: &store.Item{ID: p.ItemID, Status: store.ItemStatusDone, DeliveryState: store.DeliveryStateMerged}, DispatchID: p.DispatchID, MergeCommit: "abc1234", CleanedUp: true}, nil
+}
+
+func (m *mockBackend) ItemCreatePR(_ context.Context, p ItemCreatePRParams) (*ItemCreatePRResult, error) {
+	m.record("item.create_pr")
+	return &ItemCreatePRResult{Item: &store.Item{ID: p.ItemID, DeliveryState: store.DeliveryStatePROpened, PRURL: "https://github.com/org/repo/pull/1"}, DispatchID: p.DispatchID, PRURL: "https://github.com/org/repo/pull/1"}, nil
+}
+
+func (m *mockBackend) ChiefInboxList(_ context.Context, _ ChiefInboxListParams) (*ChiefInboxListResult, error) {
+	m.record("chief_inbox.list")
+	return &ChiefInboxListResult{Entries: []store.ChiefInboxEntry{{ID: "cinb_1", Kind: "dispatch_done"}}}, nil
+}
+
+func (m *mockBackend) ChiefInboxAck(_ context.Context, _ ChiefInboxAckParams) (*OKResult, error) {
+	m.record("chief_inbox.ack")
+	return &OKResult{OK: true}, nil
+}
+
+func (m *mockBackend) ChiefInboxWatermark(_ context.Context, p ChiefInboxWatermarkParams) (*ChiefInboxWatermarkResult, error) {
+	m.record("chief_inbox.watermark")
+	scope := p.Scope
+	if scope == "" {
+		scope = store.GlobalScope
+	}
+	return &ChiefInboxWatermarkResult{
+		Scope:            scope,
+		StopWatermarkSeq: p.UpToSeq,
+		ExpiredCount:     2,
+		UpdatedAt:        time.Now().UTC(),
+	}, nil
+}
+
+func (m *mockBackend) ChiefInboxDeadLetters(_ context.Context, _ ChiefInboxDeadLettersParams) (*ChiefInboxListResult, error) {
+	m.record("chief_inbox.dead_letters")
+	return &ChiefInboxListResult{Entries: []store.ChiefInboxEntry{{ID: "cinb_dl1", Status: store.ChiefInboxDeadLetter, LastError: "boom"}}}, nil
+}
+
+func (m *mockBackend) ChiefInboxRequeue(_ context.Context, p ChiefInboxRequeueParams) (*store.ChiefInboxEntry, error) {
+	m.record("chief_inbox.requeue")
+	return &store.ChiefInboxEntry{ID: p.ID, Status: store.ChiefInboxPending}, nil
+}
+
+func (m *mockBackend) OutboxSince(_ context.Context, p OutboxSinceParams) (*OutboxSinceResult, error) {
+	m.record("outbox.since")
+	return &OutboxSinceResult{
+		Entries: []store.ChannelOutboxEntry{{Seq: p.SinceSeq + 1, ID: "outb_1", Tier: store.OutboxTierL2, Status: store.OutboxStatusDismissed}},
+		HeadSeq: p.SinceSeq + 1,
+	}, nil
+}
+
+func (m *mockBackend) HistorySearch(_ context.Context, p HistorySearchParams) (*HistorySearchResult, error) {
+	m.record("history.search")
+	return &HistorySearchResult{
+		Query: p.Query,
+		Hits: []store.TranscriptSearchHit{{
+			Score: 1.5,
+			Match: store.TranscriptTurn{TurnIndex: 3, Role: "user", Content: p.Query},
+		}},
+	}, nil
+}
+
+func (m *mockBackend) WatchAdd(_ context.Context, p WatchAddParams) (*store.ExternalWatch, error) {
+	m.record("watch.add")
+	return &store.ExternalWatch{ID: "wtch_1", SpaceID: p.SpaceID, Kind: p.Kind, ExternalRef: p.ExternalRef, Status: store.WatchStatusActive}, nil
+}
+
+func (m *mockBackend) WatchList(_ context.Context, _ WatchListParams) (*WatchListResult, error) {
+	m.record("watch.list")
+	return &WatchListResult{Watches: []store.ExternalWatch{{ID: "wtch_1", Kind: store.WatchKindStitchLoop}}}, nil
+}
+
+func (m *mockBackend) WatchRemove(_ context.Context, _ WatchRemoveParams) (*OKResult, error) {
+	m.record("watch.remove")
+	return &OKResult{OK: true}, nil
+}
+
+func (m *mockBackend) WatchPoll(_ context.Context, _ WatchPollParams) (*WatchPollResult, error) {
+	m.record("watch.poll")
+	return &WatchPollResult{Polled: 1, Changed: 1}, nil
+}
+
+func (m *mockBackend) PolicyRuleList(_ context.Context, _ PolicyRuleListParams) (*PolicyRuleListResult, error) {
+	m.record("policy.rule_list")
+	return &PolicyRuleListResult{Rules: []store.PermissionRule{{ID: "prul_1", Signature: "command:cmd_segment:npm:ci"}}}, nil
+}
+
+func (m *mockBackend) PolicyRuleRevoke(_ context.Context, _ PolicyRuleRevokeParams) (*OKResult, error) {
+	m.record("policy.rule_revoke")
+	return &OKResult{OK: true}, nil
+}
+
+func (m *mockBackend) SpaceSetPolicy(_ context.Context, p SpaceSetPolicyParams) (*store.Space, error) {
+	m.record("space.set_policy")
+	return &store.Space{ID: p.SpaceID, PermissionPolicy: p.PermissionPolicy}, nil
+}
+
+func (m *mockBackend) CronAdd(_ context.Context, p CronAddParams) (*store.CronJob, error) {
+	m.record("cron.add")
+	return &store.CronJob{ID: "cron_1", SpaceID: p.SpaceID, Name: p.Name, ScheduleExpr: p.ScheduleExpr, Enabled: true}, nil
+}
+
+func (m *mockBackend) CronList(_ context.Context, _ CronListParams) (*CronListResult, error) {
+	m.record("cron.list")
+	return &CronListResult{Jobs: []store.CronJob{{ID: "cron_1", Name: "nightly"}}}, nil
+}
+
+func (m *mockBackend) CronToggle(_ context.Context, p CronToggleParams) (*store.CronJob, error) {
+	m.record("cron.toggle")
+	return &store.CronJob{ID: "cron_1", Name: p.IDOrName, Enabled: p.Enabled}, nil
+}
+
+func (m *mockBackend) CronRunNow(_ context.Context, _ CronRunNowParams) (*CronRunNowResult, error) {
+	m.record("cron.run_now")
+	return &CronRunNowResult{Triggered: false, Reason: "precheck skipped"}, nil
+}
+
+func (m *mockBackend) ChannelStatus(_ context.Context, _ ChannelStatusParams) (*ChannelStatusResult, error) {
+	m.record("channel.status")
+	return &ChannelStatusResult{Channels: []ChannelStatusEntry{{Channel: "imessage", Enabled: true, Healthy: true}}}, nil
+}
+
+func (m *mockBackend) ChannelTest(_ context.Context, p ChannelTestParams) (*ChannelTestResult, error) {
+	m.record("channel.test")
+	return &ChannelTestResult{OK: true, DryRun: p.DryRun, Detail: "ok"}, nil
 }
 
 func TestServerSocketPermissionsPathValidationAndStaleCleanup(t *testing.T) {
@@ -323,10 +488,18 @@ func TestAllRoutesRawMessageIDsErrorsAndLargePayload(t *testing.T) {
 	// Mount everything except Chief first to verify Phase 0 L3 NotImplemented behavior.
 	srv, err := NewServer(sock, Service{
 		Dashboard:  mock,
+		Delivery:   mock,
+		ChiefInbox: mock,
+		Outbox:     mock,
+		History:    mock,
 		Spaces:     mock,
 		State:      mock,
 		Items:      mock,
 		Dispatches: mock,
+		Watches:    mock,
+		Policy:     mock,
+		Cron:       mock,
+		Channels:   mock,
 		Chief:      nil,
 	}, nil)
 	if err != nil {
@@ -401,6 +574,12 @@ func TestAllRoutesRawMessageIDsErrorsAndLargePayload(t *testing.T) {
 	if lf, err := cli.DispatchOpenLeaf(ctx, DispatchOpenLeafParams{Mode: "review", Path: "/tmp/p"}); err != nil || lf.Verdict != "approved" {
 		t.Fatalf("DispatchOpenLeaf failed: %+v err=%v", lf, err)
 	}
+	if dp, err := cli.DispatchProgress(ctx, DispatchProgressParams{DispatchID: "dsp_1", Limit: 50}); err != nil || dp.StepCount != 3 || len(dp.Events) != 1 || dp.Events[0].Kind != "tool_call" {
+		t.Fatalf("DispatchProgress failed: %+v err=%v", dp, err)
+	}
+	if _, err := cli.DispatchProgress(ctx, DispatchProgressParams{DispatchID: "missing"}); !IsCode(err, CodeNotFound) {
+		t.Fatalf("DispatchProgress(missing) err = %v, want CodeNotFound", err)
+	}
 	if sp, err := cli.SpaceCreate(ctx, SpaceCreateParams{Slug: "s1", Name: "S1"}); err != nil || sp.Slug != "s1" {
 		t.Fatalf("SpaceCreate failed: %+v err=%v", sp, err)
 	}
@@ -451,6 +630,57 @@ func TestAllRoutesRawMessageIDsErrorsAndLargePayload(t *testing.T) {
 	}
 	if wtRes, err := cli.DispatchWait(ctx, DispatchWaitParams{ItemID: "it_1"}); err != nil || wtRes.Dispatches[0].State != store.DispatchStateDone {
 		t.Fatalf("DispatchWait failed: %+v err=%v", wtRes, err)
+	}
+	if mr, err := cli.ItemMerge(ctx, ItemMergeParams{ItemID: "it_1", DispatchID: "dsp_1"}); err != nil || mr.MergeCommit != "abc1234" {
+		t.Fatalf("ItemMerge failed: %+v err=%v", mr, err)
+	}
+	if pr, err := cli.ItemCreatePR(ctx, ItemCreatePRParams{ItemID: "it_1", DispatchID: "dsp_1"}); err != nil || pr.PRURL == "" {
+		t.Fatalf("ItemCreatePR failed: %+v err=%v", pr, err)
+	}
+	if ci, err := cli.ChiefInboxList(ctx, ChiefInboxListParams{}); err != nil || len(ci.Entries) != 1 {
+		t.Fatalf("ChiefInboxList failed: %+v err=%v", ci, err)
+	}
+	if err := cli.ChiefInboxAck(ctx, "cinb_1"); err != nil {
+		t.Fatalf("ChiefInboxAck failed: %v", err)
+	}
+	if w, err := cli.WatchAdd(ctx, WatchAddParams{SpaceID: "sp_1", Kind: store.WatchKindStitchLoop, ExternalRef: "slxp-1"}); err != nil || w.ID != "wtch_1" {
+		t.Fatalf("WatchAdd failed: %+v err=%v", w, err)
+	}
+	if wl, err := cli.WatchList(ctx, WatchListParams{}); err != nil || len(wl.Watches) != 1 {
+		t.Fatalf("WatchList failed: %+v err=%v", wl, err)
+	}
+	if wp, err := cli.WatchPoll(ctx, WatchPollParams{}); err != nil || wp.Changed != 1 {
+		t.Fatalf("WatchPoll failed: %+v err=%v", wp, err)
+	}
+	if err := cli.WatchRemove(ctx, "wtch_1"); err != nil {
+		t.Fatalf("WatchRemove failed: %v", err)
+	}
+	if prl, err := cli.PolicyRuleList(ctx, PolicyRuleListParams{}); err != nil || len(prl.Rules) != 1 {
+		t.Fatalf("PolicyRuleList failed: %+v err=%v", prl, err)
+	}
+	if err := cli.PolicyRuleRevoke(ctx, "prul_1"); err != nil {
+		t.Fatalf("PolicyRuleRevoke failed: %v", err)
+	}
+	if spPol, err := cli.SpaceSetPolicy(ctx, SpaceSetPolicyParams{SpaceID: "sp_1", PermissionPolicy: store.SpacePolicyTrusted}); err != nil || spPol.PermissionPolicy != store.SpacePolicyTrusted {
+		t.Fatalf("SpaceSetPolicy failed: %+v err=%v", spPol, err)
+	}
+	if cj, err := cli.CronAdd(ctx, CronAddParams{SpaceID: "sp_1", Name: "nightly", ScheduleExpr: "@every 10m", DispatchSpecJSON: "{}"}); err != nil || cj.ID != "cron_1" {
+		t.Fatalf("CronAdd failed: %+v err=%v", cj, err)
+	}
+	if cl, err := cli.CronList(ctx, CronListParams{}); err != nil || len(cl.Jobs) != 1 {
+		t.Fatalf("CronList failed: %+v err=%v", cl, err)
+	}
+	if ct, err := cli.CronToggle(ctx, CronToggleParams{IDOrName: "nightly", Enabled: false}); err != nil || ct.Enabled {
+		t.Fatalf("CronToggle failed: %+v err=%v", ct, err)
+	}
+	if cr, err := cli.CronRunNow(ctx, "nightly"); err != nil || cr.Triggered {
+		t.Fatalf("CronRunNow failed: %+v err=%v", cr, err)
+	}
+	if cs, err := cli.ChannelStatus(ctx, ChannelStatusParams{}); err != nil || len(cs.Channels) != 1 {
+		t.Fatalf("ChannelStatus failed: %+v err=%v", cs, err)
+	}
+	if ct, err := cli.ChannelTest(ctx, ChannelTestParams{Channel: "imessage", DryRun: true}); err != nil || !ct.OK || !ct.DryRun {
+		t.Fatalf("ChannelTest failed: %+v err=%v", ct, err)
 	}
 
 	// Verify >160KB single-line NDJSON payload passes cleanly without 64KB truncation.
@@ -635,6 +865,9 @@ func TestNoHeadOfLineBlockingDuringDispatchWait(t *testing.T) {
 
 	srv, err := NewServer(sock, Service{
 		Dashboard:  mock,
+		ChiefInbox: mock,
+		Outbox:     mock,
+		History:    mock,
 		Dispatches: mock,
 	}, nil)
 	if err != nil {
@@ -691,6 +924,84 @@ func TestNoHeadOfLineBlockingDuringDispatchWait(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("DispatchWait did not finish after unblock")
+	}
+}
+
+func TestBunnyContractFieldsRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	sock := tempSocketPath(t)
+	mock := &mockBackend{}
+
+	srv, err := NewServer(sock, Service{
+		Dashboard:  mock,
+		ChiefInbox: mock,
+		Outbox:     mock,
+		History:    mock,
+		Dispatches: mock,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(c)
+	}()
+
+	cli, err := Dial(ctx, sock)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = cli.Close() }()
+
+	snap, err := cli.SnapshotGet(ctx, SnapshotParams{})
+	if err != nil {
+		t.Fatalf("SnapshotGet: %v", err)
+	}
+	if !snap.QuotaLow || snap.QuotaRemainingPct != 15 || !strings.Contains(snap.QuotaMessage, "15%") {
+		t.Fatalf("Quota snapshot fields lost in IPC round-trip: %+v", snap)
+	}
+	if snap.DeadLetterCount != 1 || snap.OutboxSeq != 42 || snap.SlotWeightUsed != 3 || snap.SlotWeightCap != 8 || snap.QuotaResetsAt != "2026-12-25T12:00:00Z" {
+		t.Fatalf("Wave 1 SnapshotResult fields lost in IPC round-trip: %+v", snap)
+	}
+
+	wm, err := cli.ChiefInboxWatermark(ctx, ChiefInboxWatermarkParams{Scope: "global", UpToSeq: 7})
+	if err != nil || wm.StopWatermarkSeq != 7 || wm.ExpiredCount != 2 {
+		t.Fatalf("ChiefInboxWatermark failed: %+v err=%v", wm, err)
+	}
+	dls, err := cli.ChiefInboxDeadLetters(ctx, ChiefInboxDeadLettersParams{Limit: 10})
+	if err != nil || len(dls.Entries) != 1 || dls.Entries[0].Status != store.ChiefInboxDeadLetter {
+		t.Fatalf("ChiefInboxDeadLetters failed: %+v err=%v", dls, err)
+	}
+	rq, err := cli.ChiefInboxRequeue(ctx, "cinb_dl1")
+	if err != nil || rq.Status != store.ChiefInboxPending {
+		t.Fatalf("ChiefInboxRequeue failed: %+v err=%v", rq, err)
+	}
+	ob, err := cli.OutboxSince(ctx, OutboxSinceParams{SinceSeq: 10, Limit: 20})
+	if err != nil || ob.HeadSeq != 11 || len(ob.Entries) != 1 || ob.Entries[0].Status != store.OutboxStatusDismissed {
+		t.Fatalf("OutboxSince failed: %+v err=%v", ob, err)
+	}
+	hs, err := cli.HistorySearch(ctx, HistorySearchParams{Query: "timeout config", Limit: 5})
+	if err != nil || len(hs.Hits) != 1 || hs.Hits[0].Match.Content != "timeout config" {
+		t.Fatalf("HistorySearch failed: %+v err=%v", hs, err)
+	}
+
+	disp, err := cli.DispatchStart(ctx, DispatchStartParams{
+		ItemID:          "it_1",
+		Role:            store.DispatchRoleWorker,
+		WorkspaceMode:   store.WorkspaceModeDirect,
+		VerbatimRequest: "Keep existing API signature verbatim",
+		Goal:            "Update handler",
+		DoneWhen:        "Tests pass",
+	})
+	if err != nil {
+		t.Fatalf("DispatchStart: %v", err)
+	}
+	if disp.WorkspaceMode != store.WorkspaceModeDirect || disp.VerbatimRequest != "Keep existing API signature verbatim" {
+		t.Fatalf("DispatchStart Bunny fields lost in IPC round-trip: %+v", disp)
 	}
 }
 

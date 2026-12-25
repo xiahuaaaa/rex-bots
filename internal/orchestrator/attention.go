@@ -42,69 +42,95 @@ type RexController interface {
 }
 
 // AttentionEvent describes a boundary notification candidate routed through
-// AttentionRouter (L2 Needs You coalescing and active-client silencing).
+// AttentionRouter (L0 silent persistence, L1 desktop stream, L2 away-from-desk push).
 type AttentionEvent struct {
 	ItemID        string
 	DispatchID    string
+	PermissionID  string
 	Kind          store.NeedsYouKind
+	Tier          store.OutboxTier // optional; defaults to L2 when away-from-desk or L1 when active
 	Summary       string
 	BoundaryChars int
-	Immediate     bool // true for interactive permission requests that must not delay
+	Immediate     bool // true for interactive permission requests
 	OccurredAt    time.Time
 }
 
-// AttentionDigest is emitted once per coalescing window (60s by default) or
-// immediately for interactive permission prompts.
+// AttentionDigest is emitted when transactional attention events are recorded.
 type AttentionDigest struct {
-	Events         []AttentionEvent
-	Status         StatusSnapshot
-	ClientActive   bool
-	ShouldPushIM   bool
-	TotalChars     int
-	DispatchedAt   time.Time
+	Events       []AttentionEvent
+	Status       StatusSnapshot
+	ClientActive bool
+	ShouldPushIM bool
+	TotalChars   int
+	DispatchedAt time.Time
 }
 
-// AttentionSink receives coalesced AttentionDigest callbacks (e.g., for Phase 1
-// IM notifications or test assertions).
+// AttentionSink receives attention digests synchronously after transactional
+// persistence (e.g., for test assertions or custom hooks).
 type AttentionSink func(ctx context.Context, digest AttentionDigest)
 
-// AttentionRouter implements DESIGN.md §2.3 & §3.5:
-//   - Always projects current aggregate state to RexController.UpdateStatus;
-//   - Coalesces non-urgent L2 turn-boundary notifications over a configurable
-//     window (default 60s) to minimize human context switches;
-//   - Checks RexController.AnyClientActive so IM push stays silent whenever any
-//     local or Rex Remote desktop client is active.
-type AttentionRouter struct {
-	window time.Duration
-	rex    RexController
-	sink   AttentionSink
-
-	mu      sync.Mutex
-	pending []AttentionEvent
-	last    StatusSnapshot
-	timer   *time.Timer
-	closed  bool
+// RexIdleChecker is an optional extension interface that RexController
+// implementations can satisfy to support configurable idle thresholds (e.g. 10m).
+type RexIdleChecker interface {
+	AnyClientActiveWithin(ctx context.Context, window time.Duration) bool
 }
 
-// NewAttentionRouter creates an AttentionRouter. If window <= 0 it defaults to 60s.
+// AttentionRouter implements stateless, SQLite-backed attention projection:
+//   - Zero in-memory event buffers and zero time.AfterFunc timers (crash-safe);
+//   - Always projects current aggregate state to RexController.UpdateStatus;
+//   - Checks RexController active status (default 10m idle threshold) so L2 IM
+//     push stays silent whenever any local or Rex Remote desktop client is active;
+//   - Persists every routed event transactionally into SQLite `channel_outbox`
+//     (when a Store is attached) and invokes sink synchronously.
+type AttentionRouter struct {
+	window        time.Duration
+	idleThreshold time.Duration
+	rex           RexController
+	sink          AttentionSink
+
+	mu     sync.Mutex
+	last   StatusSnapshot
+	closed bool
+}
+
+// NewAttentionRouter creates an AttentionRouter with default 10-minute idle threshold.
 func NewAttentionRouter(window time.Duration, rex RexController, sink AttentionSink) *AttentionRouter {
+	return NewAttentionRouterWithIdle(window, DefaultIdlePushWindow, rex, sink)
+}
+
+// NewAttentionRouterWithIdle creates an AttentionRouter with explicit idleThreshold.
+func NewAttentionRouterWithIdle(window, idleThreshold time.Duration, rex RexController, sink AttentionSink) *AttentionRouter {
 	if window <= 0 {
 		window = 60 * time.Second
 	}
+	if idleThreshold <= 0 {
+		idleThreshold = DefaultIdlePushWindow
+	}
 	return &AttentionRouter{
-		window: window,
-		rex:    rex,
-		sink:   sink,
+		window:        window,
+		idleThreshold: idleThreshold,
+		rex:           rex,
+		sink:          sink,
 	}
 }
 
-// NotifyStatus updates Rex status projection immediately without queuing an L2 alert.
+func (r *AttentionRouter) isClientActive(ctx context.Context) bool {
+	if r == nil || r.rex == nil {
+		return false
+	}
+	if checker, ok := r.rex.(RexIdleChecker); ok {
+		return checker.AnyClientActiveWithin(ctx, r.idleThreshold)
+	}
+	return r.rex.AnyClientActive(ctx)
+}
+
+// NotifyStatus updates Rex status projection immediately without recording an alert.
 func (r *AttentionRouter) NotifyStatus(ctx context.Context, snap StatusSnapshot) {
 	if r == nil {
 		return
 	}
 	if r.rex != nil {
-		snap.AnyClientLive = r.rex.AnyClientActive(ctx)
+		snap.AnyClientLive = r.isClientActive(ctx)
 		_ = r.rex.UpdateStatus(ctx, snap)
 	}
 	r.mu.Lock()
@@ -112,9 +138,9 @@ func (r *AttentionRouter) NotifyStatus(ctx context.Context, snap StatusSnapshot)
 	r.mu.Unlock()
 }
 
-// Route records an L2 attention event, immediately updates Rex status, and
-// either flushes immediately (for interactive permission prompts) or schedules
-// a coalesced flush at the end of the turn-boundary window.
+// Route evaluates desktop activity, projects status to Rex immediately, and
+// synchronously hands the event to the transactional outbox sink without any
+// in-memory queue or timer so a daemon crash never loses pending alerts.
 func (r *AttentionRouter) Route(ctx context.Context, ev AttentionEvent, snap StatusSnapshot) {
 	if r == nil {
 		return
@@ -126,8 +152,9 @@ func (r *AttentionRouter) Route(ctx context.Context, ev AttentionEvent, snap Sta
 		ev.BoundaryChars = len([]rune(strings.TrimSpace(ev.Summary)))
 	}
 
+	clientActive := r.isClientActive(ctx)
 	if r.rex != nil {
-		snap.AnyClientLive = r.rex.AnyClientActive(ctx)
+		snap.AnyClientLive = clientActive
 		_ = r.rex.UpdateStatus(ctx, snap)
 	}
 
@@ -137,86 +164,36 @@ func (r *AttentionRouter) Route(ctx context.Context, ev AttentionEvent, snap Sta
 		return
 	}
 	r.last = snap
-	r.pending = append(r.pending, ev)
-
-	if ev.Immediate {
-		if r.timer != nil {
-			r.timer.Stop()
-			r.timer = nil
-		}
-		digest := r.takeDigestLocked(snap)
-		r.mu.Unlock()
-		r.emit(ctx, digest)
-		return
-	}
-
-	if r.timer == nil {
-		r.timer = time.AfterFunc(r.window, func() {
-			r.Flush(context.Background())
-		})
-	}
-	r.mu.Unlock()
-}
-
-// Flush drains any coalesced pending events and emits them as one AttentionDigest.
-func (r *AttentionRouter) Flush(ctx context.Context) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	if r.timer != nil {
-		r.timer.Stop()
-		r.timer = nil
-	}
-	if len(r.pending) == 0 {
-		r.mu.Unlock()
-		return
-	}
-	snap := r.last
-	digest := r.takeDigestLocked(snap)
 	r.mu.Unlock()
 
-	if r.rex != nil {
-		digest.ClientActive = r.rex.AnyClientActive(ctx)
-		digest.ShouldPushIM = !digest.ClientActive
+	shouldPush := !clientActive
+	if ev.Tier == store.OutboxTierL0 || ev.Tier == store.OutboxTierL1 {
+		shouldPush = false
 	}
-	r.emit(ctx, digest)
+
+	digest := AttentionDigest{
+		Events:       []AttentionEvent{ev},
+		Status:       snap,
+		ClientActive: clientActive,
+		ShouldPushIM: shouldPush,
+		TotalChars:   ev.BoundaryChars,
+		DispatchedAt: ev.OccurredAt,
+	}
+	if r.sink != nil {
+		r.sink(ctx, digest)
+	}
 }
 
-// Close cancels pending flush timers and prevents further emissions.
+// Flush is retained as a no-op compatibility hook now that AttentionRouter is
+// backed by SQLite transactional outbox instead of in-memory timers.
+func (r *AttentionRouter) Flush(_ context.Context) {}
+
+// Close prevents further emissions on shutdown.
 func (r *AttentionRouter) Close() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	r.closed = true
-	if r.timer != nil {
-		r.timer.Stop()
-		r.timer = nil
-	}
-	r.pending = nil
 	r.mu.Unlock()
-}
-
-func (r *AttentionRouter) takeDigestLocked(snap StatusSnapshot) AttentionDigest {
-	events := r.pending
-	r.pending = nil
-	totalChars := 0
-	for _, e := range events {
-		totalChars += e.BoundaryChars
-	}
-	return AttentionDigest{
-		Events:       events,
-		Status:       snap,
-		ClientActive: snap.AnyClientLive,
-		ShouldPushIM: !snap.AnyClientLive,
-		TotalChars:   totalChars,
-		DispatchedAt: time.Now().UTC(),
-	}
-}
-
-func (r *AttentionRouter) emit(ctx context.Context, digest AttentionDigest) {
-	if r.sink != nil && len(digest.Events) > 0 {
-		r.sink(ctx, digest)
-	}
 }

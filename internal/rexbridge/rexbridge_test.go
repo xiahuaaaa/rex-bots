@@ -1037,3 +1037,442 @@ func TestEnsureBotsWorkspace(t *testing.T) {
 		}
 	})
 }
+
+func TestFocusBlock(t *testing.T) {
+	t.Run("dry_run_never_invokes_cli", func(t *testing.T) {
+		runner := &mockRunner{}
+		b := NewBridge(BridgeConfig{DryRun: true, Runner: runner})
+		if err := b.FocusBlock(context.Background(), "session:bots", "block:chief"); err != nil {
+			t.Fatalf("dry-run FocusBlock error: %v", err)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("expected 0 runner calls in dry-run, got %d", len(runner.calls))
+		}
+	})
+
+	t.Run("calls_session_focus_block", func(t *testing.T) {
+		var payload map[string]any
+		runner := &mockRunner{
+			runFn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				if spec.Args[3] != "session.focus_block" {
+					return CommandResult{}, errors.New("unexpected method: " + spec.Args[3])
+				}
+				if err := json.Unmarshal([]byte(spec.Args[4]), &payload); err != nil {
+					t.Errorf("unmarshal focus_block payload: %v", err)
+				}
+				return CommandResult{Stdout: `{"revision":7}`}, nil
+			},
+		}
+		b := NewBridge(BridgeConfig{Runner: runner})
+		if err := b.FocusBlock(context.Background(), "session:bots", "block:chief"); err != nil {
+			t.Fatalf("FocusBlock error: %v", err)
+		}
+		if payload["session_id"] != "session:bots" || payload["block_id"] != "block:chief" {
+			t.Fatalf("unexpected focus_block payload: %+v", payload)
+		}
+	})
+
+	t.Run("validates_arguments", func(t *testing.T) {
+		b := NewBridge(BridgeConfig{DryRun: true})
+		if err := b.FocusBlock(context.Background(), "", "block:chief"); err == nil {
+			t.Fatal("expected error for empty sessionID")
+		}
+		if err := b.FocusBlock(context.Background(), "session:bots", "--bad"); err == nil {
+			t.Fatal("expected error for leading dash blockID")
+		}
+	})
+}
+
+func TestObserverLuaEmptyObjectCompatibilityAndFailClosed(t *testing.T) {
+	tracker := NewStateTracker()
+	t0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	// 1. Snapshot containing Lua `{}` for empty sessions/blocks[sid]/statuses[bid]/clients/session_ids.
+	snapEmpty := `{"v":1,"event":"snapshot","ts":1798020000,"sessions":[{"session_id":"session:s1","label":"bots"},{"session_id":"session:empty","label":"empty"}],"blocks":{"session:s1":[{"block_id":"block:b1","label":"ui","creator_name":"com.superlogical.terminal","placement":"placed"}],"session:empty":{}},"statuses":{"block:b1":{}},"clients":[{"client_id":"client:app1","info":{"kind":"app","name":"Rex.app"},"connection_state":"connected","session_ids":{}}]}`
+	ev, err := ParseObserverLine([]byte(snapEmpty))
+	if err != nil {
+		t.Fatalf("ParseObserverLine snapshot with Lua {}: %v", err)
+	}
+	if len(ev.Blocks["session:empty"]) != 0 {
+		t.Fatalf("expected empty blocks for session:empty, got %+v", ev.Blocks["session:empty"])
+	}
+	if len(ev.Statuses["block:b1"]) != 0 {
+		t.Fatalf("expected empty statuses for block:b1, got %+v", ev.Statuses["block:b1"])
+	}
+	if len(ev.Clients) != 1 || ev.Clients[0].SessionIDs == nil || len(ev.Clients[0].SessionIDs) != 0 {
+		t.Fatalf("expected client with non-nil empty session_ids, got %+v", ev.Clients)
+	}
+	tracker.Apply(ev, t0)
+
+	// 2. session_reconciled with Lua `{}` for added/removed/detached/placed_block_ids:
+	//    must decode cleanly, evict remaining placed blocks (because placed_block_ids is non-nil empty),
+	//    and refresh client activity!
+	reconcileAllEmptyObj := `{"v":1,"event":"session_reconciled","session_id":"session:s1","revision":2,"client_id":"client:app1","added":{},"removed":{},"detached":{},"placed_block_ids":{}}`
+	recEv, err := ParseObserverLine([]byte(reconcileAllEmptyObj))
+	if err != nil {
+		t.Fatalf("ParseObserverLine reconcile with Lua {}: %v", err)
+	}
+	if recEv.PlacedBlockIDs == nil || len(recEv.PlacedBlockIDs) != 0 {
+		t.Fatalf("expected non-nil empty PlacedBlockIDs, got %#v", recEv.PlacedBlockIDs)
+	}
+	t1 := t0.Add(5 * time.Minute)
+	tracker.Apply(recEv, t1)
+	if got := tracker.PlacedBlocks("session:s1"); len(got) != 0 {
+		t.Fatalf("expected block:b1 evicted when placed_block_ids={}, got %+v", got)
+	}
+	if !tracker.IsAnyClientActive(t1.Add(30*time.Second), 2*time.Minute) {
+		t.Fatal("expected session_reconciled with Lua {} to refresh client activity")
+	}
+
+	// 3. session_reconciled with omitted optional empty lists (observer.lua non_empty_list output).
+	reconcileOmitted := `{"v":1,"event":"session_reconciled","session_id":"session:s1","revision":3,"client_id":"client:app1","placed_block_ids":["block:b1"]}`
+	if _, err := ParseObserverLine([]byte(reconcileOmitted)); err != nil {
+		t.Fatalf("ParseObserverLine reconcile omitted empty lists: %v", err)
+	}
+
+	// 4. session_created with Lua `"blocks":{}` must map to SessionBlocks (not snapshot Blocks map).
+	createdEmptyObj := `{"v":1,"event":"session_created","session_id":"session:new","label":"new","blocks":{}}`
+	crEv, err := ParseObserverLine([]byte(createdEmptyObj))
+	if err != nil {
+		t.Fatalf("ParseObserverLine session_created blocks={}: %v", err)
+	}
+	if crEv.Blocks != nil {
+		t.Fatalf("session_created must not populate snapshot Blocks map, got %+v", crEv.Blocks)
+	}
+	if crEv.SessionBlocks == nil || len(crEv.SessionBlocks) != 0 {
+		t.Fatalf("expected empty SessionBlocks slice, got %#v", crEv.SessionBlocks)
+	}
+
+	// 5. program_status_removed with Lua `"ids":{}` decodes cleanly.
+	rmEmptyObj := `{"v":1,"event":"program_status_removed","session_id":"session:s1","block_id":"block:b1","ids":{}}`
+	if _, err := ParseObserverLine([]byte(rmEmptyObj)); err != nil {
+		t.Fatalf("ParseObserverLine program_status_removed ids={}: %v", err)
+	}
+
+	// 6. Fail-closed: non-empty objects in slice fields MUST still fail to decode.
+	badCases := []string{
+		`{"v":1,"event":"session_reconciled","session_id":"session:s1","added":{"unexpected":1}}`,
+		`{"v":1,"event":"session_reconciled","session_id":"session:s1","detached":{"k":"v"}}`,
+		`{"v":1,"event":"program_status_removed","session_id":"session:s1","block_id":"block:b1","ids":{"x":true}}`,
+		`{"v":1,"event":"session_created","session_id":"session:s2","label":"bad","blocks":{"not":"a_list"}}`,
+	}
+	for _, raw := range badCases {
+		if _, err := ParseObserverLine([]byte(raw)); err == nil {
+			t.Fatalf("expected non-empty object to fail-closed, but decoded cleanly: %s", raw)
+		}
+	}
+}
+
+func TestChiefFiveGateDeliveryGuardAndDeliverToChiefIfIdle(t *testing.T) {
+	now := time.Date(2026, 12, 24, 11, 10, 0, 0, time.UTC)
+	idleOldTS := now.Add(-15 * time.Second).Format(time.RFC3339Nano)
+	idleFreshTS := now.Add(-500 * time.Millisecond).Format(time.RFC3339Nano)
+
+	sessionsJSON := `{"sessions":[{"session_id":"session:bots","label":"bots"}]}`
+	placedChiefBlocks := `{"blocks":[
+		{"block_id":"block:board","label":"rex-bots-board","creator_name":"com.superlogical.terminal","placement":"placed"},
+		{"block_id":"block:chief","label":"rex-bots-chief","creator_name":"com.superlogical.terminal","placement":"placed"}
+	]}`
+	agyProc := `{"child":{"pid":40358,"name":"agy"},"foreground":{"pid":40358,"user_id":501,"name":"agy","argv0":"/opt/homebrew/bin/agy","invoked_path":"/opt/homebrew/bin/agy"},"last_exit":null}`
+	fishProc := `{"child":{"pid":100,"name":"login"},"foreground":{"pid":200,"user_id":501,"name":"fish","argv0":"fish","invoked_path":"fish"},"last_exit":null}`
+
+	idleStatus := `{"records":[{"app":"antigravity","effective_app":"antigravity","owner":{"name":"agy","pid":40358},"state":"idle","updated_at":"` + idleOldTS + `"}]}`
+	doneStatus := `{"records":[{"app":"antigravity","effective_app":"antigravity","owner":{"name":"agy","pid":40358},"state":"done","updated_at":"` + idleOldTS + `"}]}`
+	workingStatus := `{"records":[{"app":"antigravity","effective_app":"antigravity","owner":{"name":"agy","pid":40358},"state":"working","updated_at":"` + idleOldTS + `"}]}`
+	blockedStatus := `{"records":[{"app":"antigravity","effective_app":"antigravity","owner":{"name":"agy","pid":40358},"state":"blocked","kind":"permission","updated_at":"` + idleOldTS + `"}]}`
+	stalePIDStatus := `{"records":[{"app":"antigravity","effective_app":"antigravity","owner":{"name":"agy","pid":99999},"state":"idle","updated_at":"` + idleOldTS + `"}]}`
+	freshIdleStatus := `{"records":[{"app":"antigravity","effective_app":"antigravity","owner":{"name":"agy","pid":40358},"state":"idle","updated_at":"` + idleFreshTS + `"}]}`
+	emptyStatus := `{"records":{}}`
+
+	// Real-world idle agy composer screen (top pure rule, bare `>`, bottom rule with `ctx 24%`, shortcuts bar).
+	cleanAgyChiefScreen := strings.Join([]string{
+		"Summary of previous task",
+		"────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────── ctx 24% ─────",
+		"? for shortcuts             auto · Gemini Neon · low · ▄ 48%(4d)",
+	}, "\n")
+
+	// Real-world Switch Model modal overlay captured when OSC 7501 still reports state=idle.
+	switchModelModalScreen := strings.Join([]string{
+		"Switch Model",
+		"  Search:",
+		"          ────────────────────",
+		"  Gemini Neon       (current)",
+		"  Gemini Carbon",
+		"> Gemini Helium",
+		"  Gemini Hydrogen",
+		"  Orchestrator",
+		"  Claude Opus 5.5",
+		"  Claude Sonnet 5.5",
+		"  Effort  ◂      ●━━━━━━━━━━◉──────────○──────────○      ▸",
+		"                low      medium      high       xhigh",
+		"Keyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back",
+		"                                   auto · Gemini Neon · low · ▄ 48%(4d)",
+	}, "\n")
+
+	busyCancelOverlayScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		">",
+		"────────────────────────────────────────── ctx 37% ─────",
+		"esc to cancel               auto · Gemini Neon · medium · 2 s",
+	}, "\n")
+
+	noComposerScreen := strings.Join([]string{
+		"Previous output line 1",
+		"Previous output line 2",
+		"? for shortcuts",
+	}, "\n")
+
+	singleLineDraftScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		"> please check the migration before merging",
+		"────────────────────────────────────────── ctx 24% ─────",
+		"? for shortcuts",
+	}, "\n")
+
+	multiLineDraftScreen := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		">",
+		"second line of unsent multiline user draft",
+		"────────────────────────────────────────── ctx 24% ─────",
+		"? for shortcuts",
+	}, "\n")
+
+	markdownBlockquoteAboveNoComposer := strings.Join([]string{
+		"────────────────────────────────────────────────────────",
+		"> quoted text in conversation",
+		"Some explanation line",
+		"────────────────────────────────────────────────────────",
+		"Footer without composer",
+		"────────────────────────────────────────────────────────",
+		"? for shortcuts",
+	}, "\n")
+
+	makeChiefBridge := func(sessJSON, blkJSON, procJSON, statusJSON, screenText string, deliveredText *string) *Bridge {
+		runner := &mockRunner{
+			runFn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				switch spec.Args[3] {
+				case "session.list":
+					return CommandResult{Stdout: sessJSON}, nil
+				case "session.list_blocks":
+					return CommandResult{Stdout: blkJSON}, nil
+				case terminalCreatorName + ".process":
+					return CommandResult{Stdout: procJSON}, nil
+				case terminalCreatorName + ".program_status":
+					return CommandResult{Stdout: statusJSON}, nil
+				case terminalCreatorName + ".format":
+					b, _ := json.Marshal(map[string]string{"content": screenText})
+					return CommandResult{Stdout: string(b)}, nil
+				case terminalCreatorName + ".input":
+					if deliveredText != nil {
+						*deliveredText = spec.Args[4]
+					}
+					return CommandResult{Stdout: `{"bytes_written":32}`}, nil
+				default:
+					return CommandResult{}, errors.New("unexpected method: " + spec.Args[3])
+				}
+			},
+		}
+		return NewBridge(BridgeConfig{
+			Runner: runner,
+			Now:    func() time.Time { return now },
+		})
+	}
+
+	t.Run("passes_all_five_gates_on_idle_and_delivers_atomically", func(t *testing.T) {
+		var delivered string
+		b := makeChiefBridge(sessionsJSON, placedChiefBlocks, agyProc, idleStatus, cleanAgyChiefScreen, &delivered)
+		ok, reason, err := b.DeliverToChiefIfIdle(context.Background(), "[rex-bots-inbox] 1 item ready for review")
+		if err != nil || !ok || reason != "" {
+			t.Fatalf("expected DeliverToChiefIfIdle pass, got ok=%v reason=%q err=%v", ok, reason, err)
+		}
+		if !strings.Contains(delivered, `"block_id":"block:chief"`) ||
+			!strings.Contains(delivered, `[rex-bots-inbox] 1 item ready for review`) ||
+			!strings.Contains(delivered, `"key":"enter"`) {
+			t.Fatalf("unexpected PTY delivery payload: %s", delivered)
+		}
+	})
+
+	t.Run("passes_all_five_gates_on_done_state", func(t *testing.T) {
+		var delivered string
+		b := makeChiefBridge(sessionsJSON, placedChiefBlocks, agyProc, doneStatus, cleanAgyChiefScreen, &delivered)
+		rep, err := b.DeliverToChiefIfIdleWithReport(context.Background(), "Worker finished")
+		if err != nil {
+			t.Fatalf("expected done state pass, got %v", err)
+		}
+		if !rep.Passed || len(rep.Checks) != 5 || delivered == "" {
+			t.Fatalf("expected 5 passing checks and delivery, got rep=%+v delivered=%q", rep, delivered)
+		}
+	})
+
+	t.Run("dry_run_skips_cli", func(t *testing.T) {
+		runner := &mockRunner{}
+		b := NewBridge(BridgeConfig{DryRun: true, Runner: runner})
+		ok, reason, err := b.DeliverToChiefIfIdle(context.Background(), "hello")
+		if err != nil || !ok || reason != "" {
+			t.Fatalf("dry-run unexpected result: ok=%v reason=%q err=%v", ok, reason, err)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("dry-run should not invoke runner, got %d calls", len(runner.calls))
+		}
+	})
+
+	blockedCases := []struct {
+		name       string
+		sessJSON   string
+		blkJSON    string
+		procJSON   string
+		statusJSON string
+		screen     string
+		wantCheck  PTYGuardCheck
+	}{
+		{
+			name:       "gate1_missing_bots_session",
+			sessJSON:   `{"sessions":[]}`,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckBlockExists,
+		},
+		{
+			name:       "gate1_chief_block_detached",
+			sessJSON:   sessionsJSON,
+			blkJSON:    `{"blocks":[{"block_id":"block:chief","label":"rex-bots-chief","creator_name":"com.superlogical.terminal","placement":"detached"}]}`,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckBlockExists,
+		},
+		{
+			name:       "gate2_stale_osc7501_after_exit_to_fish_shell",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   fishProc,
+			statusJSON: idleStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckExpectedAgent,
+		},
+		{
+			name:       "gate3_osc7501_working",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: workingStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckOSC7501Ready,
+		},
+		{
+			name:       "gate3_osc7501_blocked",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: blockedStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckOSC7501Ready,
+		},
+		{
+			name:       "gate3_osc7501_stale_pid_mismatch",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: stalePIDStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckOSC7501Ready,
+		},
+		{
+			name:       "gate3_osc7501_within_2s_idle_grace",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: freshIdleStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckOSC7501Ready,
+		},
+		{
+			name:       "gate3_osc7501_empty_records_fail_closed",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: emptyStatus,
+			screen:     cleanAgyChiefScreen,
+			wantCheck:  CheckOSC7501Ready,
+		},
+		{
+			name:       "gate4_switch_model_modal_while_osc7501_idle",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     switchModelModalScreen,
+			wantCheck:  CheckComposerReady,
+		},
+		{
+			name:       "gate4_esc_to_cancel_busy_bar",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     busyCancelOverlayScreen,
+			wantCheck:  CheckComposerReady,
+		},
+		{
+			name:       "gate4_missing_framed_composer_fail_closed",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     noComposerScreen,
+			wantCheck:  CheckComposerReady,
+		},
+		{
+			name:       "gate4_markdown_blockquote_not_mistaken_for_composer",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     markdownBlockquoteAboveNoComposer,
+			wantCheck:  CheckComposerReady,
+		},
+		{
+			name:       "gate5_single_line_unsent_draft",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     singleLineDraftScreen,
+			wantCheck:  CheckNoDraft,
+		},
+		{
+			name:       "gate5_multi_line_unsent_draft",
+			sessJSON:   sessionsJSON,
+			blkJSON:    placedChiefBlocks,
+			procJSON:   agyProc,
+			statusJSON: idleStatus,
+			screen:     multiLineDraftScreen,
+			wantCheck:  CheckNoDraft,
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var delivered string
+			b := makeChiefBridge(tc.sessJSON, tc.blkJSON, tc.procJSON, tc.statusJSON, tc.screen, &delivered)
+			// Verify DeliverToChiefIfIdleWithReport exposes typed *PTYGuardError.
+			_, rerr := b.DeliverToChiefIfIdleWithReport(context.Background(), "wake up chief")
+			var ge *PTYGuardError
+			if !errors.As(rerr, &ge) || ge.Check != tc.wantCheck {
+				t.Fatalf("want PTYGuardError[%s], got err=%v", tc.wantCheck, rerr)
+			}
+			// Verify DeliverToChiefIfIdle satisfies orchestrator.ChiefDeliverer: (false, reason, nil).
+			ok, reason, err := b.DeliverToChiefIfIdle(context.Background(), "wake up chief")
+			if err != nil || ok || !strings.Contains(reason, "["+string(tc.wantCheck)+"]") {
+				t.Fatalf("want deferred (false, [%s]..., nil), got ok=%v reason=%q err=%v", tc.wantCheck, ok, reason, err)
+			}
+			if delivered != "" {
+				t.Fatalf("must not write PTY bytes on guard failure, got %s", delivered)
+			}
+		})
+	}
+}

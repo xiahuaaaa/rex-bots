@@ -63,6 +63,8 @@ func TestEmbeddedAssetsExistAndConstraints(t *testing.T) {
 		"opts.bin",
 		"ctx.server",
 		"host_argv",
+		"session_has_workspace",
+		"rex-bots-chief",
 	}
 	for _, sym := range requiredPluginSymbols {
 		if !strings.Contains(PluginLua, sym) {
@@ -80,6 +82,7 @@ func TestEmbeddedAssetsExistAndConstraints(t *testing.T) {
 		`client_joined`,
 		`client_left`,
 		`session.list_blocks`,
+		`non_empty_list`,
 	}
 	for _, ev := range requiredEvents {
 		if !strings.Contains(ObserverLua, ev) {
@@ -209,28 +212,37 @@ recorded_actions["rex_bots_toggle_board"].run({ session_id = "s1", server = "rem
 assert(layer_opts[2].command[1] == "rex-bots" and layer_opts[2].command[2] == "ui",
   "remote toggle_board must fall back to rex-bots")
 
--- 4. goto_bots when bots session lacks rex-bots-board calls "up --json"
-bots_blocks = { { block_id = "b1", label = "shell", placement = "placed" } }
-recorded_actions["rex_bots_goto"].run({ session_id = "s1", client_id = "c1" })
-assert(exec_calls[3][1] == "/opt/bin/rex-bots" and exec_calls[3][2] == "up" and exec_calls[3][3] == "--json",
-  "goto_bots without board must run up --json")
-
--- 5. goto_bots fast-path when bots session already has placed rex-bots-board does NOT call up
-local before_fast = #exec_calls
+-- 4. goto_bots when bots session has only board (missing chief) still calls "up --json"
 bots_blocks = { { block_id = "b2", label = "rex-bots-board", placement = "placed" } }
 recorded_actions["rex_bots_goto"].run({ session_id = "s1", client_id = "c1" })
-assert(#exec_calls == before_fast, "goto_bots with existing board must fast-path without calling up")
+assert(exec_calls[3][1] == "/opt/bin/rex-bots" and exec_calls[3][2] == "up" and exec_calls[3][3] == "--json",
+  "goto_bots missing chief must run up --json")
 
--- 6. goto_bots remotely without board uses host PATH "rex-bots up --json"
-bots_blocks = {}
+-- 5. goto_bots when bots session has only chief (missing board) still calls "up --json"
+bots_blocks = { { block_id = "c2", label = "rex-bots-chief", placement = "placed" } }
+recorded_actions["rex_bots_goto"].run({ session_id = "s1", client_id = "c1" })
+assert(exec_calls[4][1] == "/opt/bin/rex-bots" and exec_calls[4][2] == "up" and exec_calls[4][3] == "--json",
+  "goto_bots missing board must run up --json")
+
+-- 6. goto_bots fast-path when bots session has BOTH placed board and chief does NOT call up
+local before_fast = #exec_calls
+bots_blocks = {
+  { block_id = "b2", label = "rex-bots-board", placement = "placed" },
+  { block_id = "c2", label = "rex-bots-chief", placement = "placed" },
+}
+recorded_actions["rex_bots_goto"].run({ session_id = "s1", client_id = "c1" })
+assert(#exec_calls == before_fast, "goto_bots with both board & chief must fast-path without calling up")
+
+-- 7. goto_bots remotely without complete workspace uses host PATH "rex-bots up --json"
+bots_blocks = { { block_id = "b2", label = "rex-bots-board", placement = "placed" } }
 recorded_actions["rex_bots_goto"].run({ session_id = "s1", client_id = "c1", server = "remote-host" })
-assert(exec_calls[4][1] == "rex-bots" and exec_calls[4][2] == "up" and exec_calls[4][3] == "--json",
-  "remote goto_bots must run host rex-bots up --json")
+assert(exec_calls[5][1] == "rex-bots" and exec_calls[5][2] == "up" and exec_calls[5][3] == "--json",
+  "remote goto_bots missing chief must run host rex-bots up --json")
 
--- 7. setup with string bin also works
+-- 8. setup with string bin also works
 mod.setup({ bin = "/usr/local/bin/rex-bots" })
 recorded_actions["rex_bots_inbox"].run({ session_id = "s1" })
-assert(exec_calls[5][1] == "/usr/local/bin/rex-bots", "string opts.bin must work locally")
+assert(exec_calls[6][1] == "/usr/local/bin/rex-bots", "string opts.bin must work locally")
 
 print("LUA_VM_SETUP_OK")
 `

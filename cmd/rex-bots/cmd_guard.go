@@ -66,9 +66,8 @@ func (a *app) cmdGuardHook(args []string) int {
 			SpacesDir:   resolvedSpacesDir,
 			RexBotsHome: resolvedHome,
 		}
-		eval = func(in guard.PreToolUseInput) guard.Verdict {
-			return guard.EvaluateChief(in, cfg)
-		}
+		_ = guard.RunChiefHook(a.stdin, a.stdout, cfg)
+		return 0
 	default:
 		return emitFallback(guard.DecisionForceAsk, fmt.Sprintf("unknown guard-hook role %q", *role))
 	}

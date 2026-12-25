@@ -276,6 +276,13 @@ func (f *fakeIPCService) DispatchOpenLeaf(_ context.Context, p ipc.DispatchOpenL
 	return &ipc.DispatchOpenLeafResult{Mode: p.Mode, Verdict: "approved", TargetPath: p.Path}, nil
 }
 
+func (f *fakeIPCService) DispatchProgress(_ context.Context, p ipc.DispatchProgressParams) (*ipc.DispatchProgressResult, error) {
+	return &ipc.DispatchProgressResult{
+		Dispatch: &store.Dispatch{ID: p.DispatchID, State: store.DispatchStateRunning},
+		Events:   []ipc.DispatchProgressEvent{},
+	}, nil
+}
+
 func (f *fakeIPCService) SpaceCreate(_ context.Context, p ipc.SpaceCreateParams) (*store.Space, error) {
 	f.mu.Lock()
 	f.lastSpaceNew = p
@@ -563,7 +570,7 @@ func TestIPCClientCommandsAndChiefCtl(t *testing.T) {
 func TestCmdChiefAndUI(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "rb-home")
 
-	// 1. Chief dry-run pins conversation ID and includes idle nudge env + settings flag
+	// 1. Chief --dry-run previews command without touching disk (zero side effects).
 	a, stdout, stderr := newTestApp(t, home, "", "")
 	code := a.run([]string{"chief", "--conversation", "11111111-2222-3333-4444-555555555555", "--dry-run"})
 	if code != 0 {
@@ -579,14 +586,23 @@ func TestCmdChiefAndUI(t *testing.T) {
 	if dry["idle_nudge_env"] != agyacp.IdleNudgeEnvKey+"="+agyacp.IdleNudgeEnvValue {
 		t.Fatalf("missing idle nudge env: %v", dry["idle_nudge_env"])
 	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("chief --dry-run must not create or mutate home dir %s, err=%v", home, err)
+	}
 
-	// 2. Subsequent chief launch without --conversation automatically resumes persisted ID via execFn
+	// 2. Real chief launch with --conversation pins ID, and subsequent launch without --conversation resumes it via execFn.
 	fakeAgy := filepath.Join(t.TempDir(), "fake-agy")
 	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	origWD, _ := os.Getwd()
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	aPin, _, stderrPin := newTestApp(t, home, "", "")
+	aPin.execFn = func(string, []string, []string) error { return nil }
+	if code := aPin.run([]string{"chief", "--agy", fakeAgy, "--conversation", "11111111-2222-3333-4444-555555555555"}); code != 0 {
+		t.Fatalf("chief pin exec exit=%d stderr=%s", code, stderrPin.String())
+	}
 
 	var capturedArgv []string
 	var capturedEnv []string

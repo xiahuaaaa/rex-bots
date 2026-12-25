@@ -214,6 +214,8 @@ func (a *app) cmdDecide(args []string) error {
 	reply := fs.String("reply", "", "Reply text for question/review items")
 	snooze := fs.String("snooze", "", "Snooze duration (e.g. 30m, 2h)")
 	dismiss := fs.Bool("dismiss", false, "Dismiss the Needs You item")
+	rememberRule := fs.Bool("remember-rule", false, "Persist normalized allow-similar rule when approving")
+	ruleScope := fs.String("rule-scope", "space", "Scope for --remember-rule: space|dispatch")
 	expectedVer := fs.Int64("expected-version", 0, "Optional optimistic lock version")
 	autostart := a.registerAutostartFlag(fs)
 	asJSON := fs.Bool("json", false, "Emit JSON output")
@@ -301,6 +303,8 @@ func (a *app) cmdDecide(args []string) error {
 		ReplyText:       replyText,
 		SnoozeUntil:     snoozeUntil,
 		ExpectedVersion: *expectedVer,
+		RememberRule:    *rememberRule,
+		RuleScope:       strings.TrimSpace(*ruleScope),
 	})
 	if err != nil {
 		return err

@@ -360,7 +360,15 @@ func (s *Store) ListWorkingState(ctx context.Context, f ListWorkingStateFilter) 
 // QueryActiveWorkingStateBudget returns active, non-expired working_state rows
 // for the specified scopes (defaulting to global) truncated to fit within
 // maxTokens (defaulting to DefaultWorkingStateBudgetTokens = 500).
-// Most recently updated entries take priority.
+//
+// Bunny §3.2 70/30 dual-bucket guaranteed quota:
+//   - Bucket A (70% floor): constraint & correction entries
+//   - Bucket B (30% floor): open_question & context_gap entries
+//
+// Within each bucket, most recently updated entries take priority. Any unused
+// tokens from either bucket are automatically lent to the other bucket so total
+// budget utilization stays maximized while guaranteeing neither bucket starves
+// the other.
 func (s *Store) QueryActiveWorkingStateBudget(ctx context.Context, scopes []string, maxTokens int, now time.Time) (WorkingStateBudgetResult, error) {
 	if len(scopes) == 0 {
 		scopes = []string{GlobalScope}
@@ -385,33 +393,121 @@ func (s *Store) QueryActiveWorkingStateBudget(ctx context.Context, scopes []stri
 	res := WorkingStateBudgetResult{
 		BudgetTokens: maxTokens,
 	}
-	used := 0
+	if len(entries) == 0 {
+		return res, nil
+	}
+
+	type indexedEntry struct {
+		origIdx int
+		entry   WorkingState
+		tokens  int
+	}
+
+	var bucketA, bucketB []indexedEntry
 	for i, e := range entries {
-		// Account for kind/scope framing (~4 tokens) plus content tokens.
-		entryTokens := EstimateTokens(e.Content) + 4
-		if used+entryTokens <= maxTokens {
-			res.Entries = append(res.Entries, e)
-			used += entryTokens
-			continue
+		ie := indexedEntry{
+			origIdx: i,
+			entry:   e,
+			tokens:  EstimateTokens(e.Content) + 4, // ~4 tokens for kind/scope framing
 		}
-		// If even the single highest-priority entry exceeds the budget, include a
-		// budget-fitted truncated copy so the caller never receives an empty list
-		// when active constraints exist.
-		if len(res.Entries) == 0 && maxTokens > 4 {
-			trimmed := e
-			trimmed.Content = truncateToTokenBudget(e.Content, maxTokens-4)
-			trimmedTokens := EstimateTokens(trimmed.Content) + 4
-			res.Entries = append(res.Entries, trimmed)
-			used += trimmedTokens
-			res.Truncated = true
-			res.OmittedCount = len(entries) - (i + 1)
+		switch e.Kind {
+		case WorkingStateKindOpenQuestion, WorkingStateKindContextGap:
+			bucketB = append(bucketB, ie)
+		default:
+			// constraint, correction (and any future guardrails) go to Bucket A (70%).
+			bucketA = append(bucketA, ie)
+		}
+	}
+
+	budgetA := (maxTokens * 70) / 100
+	budgetB := maxTokens - budgetA
+
+	var picked []indexedEntry
+	usedA, usedB := 0, 0
+	idxA, idxB := 0, 0
+	trimmedAny := false
+
+	// Phase 1: Fill each bucket up to its guaranteed floor in recency order.
+	for idxA < len(bucketA) && usedA+bucketA[idxA].tokens <= budgetA {
+		picked = append(picked, bucketA[idxA])
+		usedA += bucketA[idxA].tokens
+		idxA++
+	}
+	for idxB < len(bucketB) && usedB+bucketB[idxB].tokens <= budgetB {
+		picked = append(picked, bucketB[idxB])
+		usedB += bucketB[idxB].tokens
+		idxB++
+	}
+
+	// Floor guarantee for single oversized head entry when the other bucket
+	// consumes enough budget that Phase 2 borrowing could not fit it whole.
+	if len(bucketB) > 0 && idxB == 0 && budgetB > 4 && bucketB[0].tokens > maxTokens-usedA {
+		trimmed := bucketB[0]
+		trimmed.entry.Content = truncateToTokenBudget(trimmed.entry.Content, budgetB-4)
+		trimmed.tokens = EstimateTokens(trimmed.entry.Content) + 4
+		picked = append(picked, trimmed)
+		usedB += trimmed.tokens
+		idxB = 1
+		trimmedAny = true
+	}
+	if len(bucketA) > 0 && idxA == 0 && budgetA > 4 && bucketA[0].tokens > maxTokens-usedB {
+		trimmed := bucketA[0]
+		trimmed.entry.Content = truncateToTokenBudget(trimmed.entry.Content, budgetA-4)
+		trimmed.tokens = EstimateTokens(trimmed.entry.Content) + 4
+		picked = append(picked, trimmed)
+		usedA += trimmed.tokens
+		idxA = 1
+		trimmedAny = true
+	}
+
+	// Phase 2: Lend unused budget across buckets in global recency order.
+	used := usedA + usedB
+	for idxA < len(bucketA) || idxB < len(bucketB) {
+		canA := idxA < len(bucketA) && used+bucketA[idxA].tokens <= maxTokens
+		canB := idxB < len(bucketB) && used+bucketB[idxB].tokens <= maxTokens
+		if !canA && !canB {
 			break
 		}
-		res.Truncated = true
-		res.OmittedCount = len(entries) - i
-		break
+		if canA && (!canB || bucketA[idxA].origIdx < bucketB[idxB].origIdx) {
+			picked = append(picked, bucketA[idxA])
+			used += bucketA[idxA].tokens
+			idxA++
+		} else {
+			picked = append(picked, bucketB[idxB])
+			used += bucketB[idxB].tokens
+			idxB++
+		}
+	}
+
+	// Ultimate fallback: if even the highest-priority entry exceeded maxTokens,
+	// return one budget-fitted truncated entry so callers never get an empty list.
+	if len(picked) == 0 && maxTokens > 4 {
+		trimmed := entries[0]
+		trimmed.Content = truncateToTokenBudget(trimmed.Content, maxTokens-4)
+		toks := EstimateTokens(trimmed.Content) + 4
+		picked = append(picked, indexedEntry{origIdx: 0, entry: trimmed, tokens: toks})
+		used = toks
+		trimmedAny = true
+	}
+
+	// Restore global recency ordering (origIdx ASC matches updated_at DESC).
+	for i := 1; i < len(picked); i++ {
+		cur := picked[i]
+		j := i - 1
+		for j >= 0 && picked[j].origIdx > cur.origIdx {
+			picked[j+1] = picked[j]
+			j--
+		}
+		picked[j+1] = cur
+	}
+
+	res.Entries = make([]WorkingState, 0, len(picked))
+	for _, p := range picked {
+		res.Entries = append(res.Entries, p.entry)
 	}
 	res.TotalTokens = used
+	res.OmittedCount = len(entries) - len(picked)
+	res.Truncated = trimmedAny || res.OmittedCount > 0
 	return res, nil
 }
 

@@ -54,6 +54,7 @@ Tombstones for user-deleted memories. Entries listed here must never be restored
 // Paths centralizes all runtime file and directory locations for a rex-bots instance.
 type Paths struct {
 	Home        string
+	ConfigJSON  string
 	StateDB     string
 	DaemonSock  string
 	DaemonPID   string
@@ -97,6 +98,7 @@ func FromHome(home string) (*Paths, error) {
 
 	return &Paths{
 		Home:        absHome,
+		ConfigJSON:  filepath.Join(absHome, "config.json"),
 		StateDB:     filepath.Join(absHome, "state.sqlite"),
 		DaemonSock:  filepath.Join(absHome, "daemon.sock"),
 		DaemonPID:   filepath.Join(absHome, "daemon.pid"),

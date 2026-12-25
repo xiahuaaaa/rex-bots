@@ -22,9 +22,13 @@ type Client interface {
 	Done() <-chan struct{}
 	Close() error
 	ItemDecide(ctx context.Context, p ipc.ItemDecideParams) (*ipc.ItemDecideResult, error)
+	ItemMerge(ctx context.Context, p ipc.ItemMergeParams) (*ipc.ItemMergeResult, error)
+	ItemCreatePR(ctx context.Context, p ipc.ItemCreatePRParams) (*ipc.ItemCreatePRResult, error)
 	DispatchStepIn(ctx context.Context, dispatchID string) (*ipc.DispatchStepInResult, error)
 	DispatchHandBack(ctx context.Context, p ipc.DispatchHandBackParams) (*ipc.DispatchHandBackResult, error)
 	DispatchOpenLeaf(ctx context.Context, p ipc.DispatchOpenLeafParams) (*ipc.DispatchOpenLeafResult, error)
+	DispatchProgress(ctx context.Context, p ipc.DispatchProgressParams) (*ipc.DispatchProgressResult, error)
+	DispatchRework(ctx context.Context, p ipc.DispatchReworkParams) (*store.Dispatch, error)
 }
 
 // DialFunc establishes a new IPC Client connection.
@@ -57,7 +61,10 @@ type Config struct {
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
 	Now            func() time.Time
-	ChatPane       ChatPaneSlot // Phase 2 L3 mount point (nil in L2).
+	OpenChief      func(ctx context.Context) (string, error) // Optional host callback to ensure/focus the Chief pane.
+	CopyClipboard  func(text string) error                   // Optional clipboard override (defaults to OSC 52 + macOS pbcopy).
+	IconMode       IconMode                                  // Optional icon tier ("nerd" default | "unicode" | "ascii"; falls back to REX_BOTS_ICONS).
+	ChatPane       ChatPaneSlot                              // Phase 2 L3 mount point (nil in L2).
 }
 
 // --- Bubble Tea Messages (strictly isolated from View rendering) ---
@@ -94,6 +101,14 @@ type actionResultMsg struct {
 	err     error
 }
 
+type elapsedTickMsg struct{}
+
+type dispatchProgressLoadedMsg struct {
+	dispatchID string
+	result     *ipc.DispatchProgressResult
+	err        error
+}
+
 // dispatchToolCallPayload mirrors harness.ToolCallInfo emitted by the
 // orchestrator inside `dispatch.updated` events (`tool_call` / `tool_call_update`).
 type dispatchToolCallPayload struct {
@@ -103,17 +118,31 @@ type dispatchToolCallPayload struct {
 }
 
 // dispatchProgressPayload captures optional live metadata emitted inside
-// `dispatch.updated` events (current tool step, tool_call, token usage, etc.).
+// `dispatch.updated` events (current tool step, progress_event, step_count,
+// legacy tool_call, token usage, etc.).
 type dispatchProgressPayload struct {
-	Dispatch    *store.Dispatch          `json:"dispatch,omitempty"`
-	DispatchID  string                   `json:"dispatch_id,omitempty"`
-	ID          string                   `json:"id,omitempty"`
-	CurrentStep string                   `json:"current_step,omitempty"`
-	Step        string                   `json:"step,omitempty"`
-	UpdateType  string                   `json:"update_type,omitempty"`
-	ToolCall    *dispatchToolCallPayload `json:"tool_call,omitempty"`
-	Tokens      int64                    `json:"tokens,omitempty"`
-	TotalTokens int64                    `json:"total_tokens,omitempty"`
+	Dispatch      *store.Dispatch            `json:"dispatch,omitempty"`
+	DispatchID    string                     `json:"dispatch_id,omitempty"`
+	ID            string                     `json:"id,omitempty"`
+	CurrentStep   string                     `json:"current_step,omitempty"`
+	Step          string                     `json:"step,omitempty"`
+	UpdateType    string                     `json:"update_type,omitempty"`
+	ToolCall      *dispatchToolCallPayload   `json:"tool_call,omitempty"`
+	ProgressEvent *ipc.DispatchProgressEvent `json:"progress_event,omitempty"`
+	StepCount     int                        `json:"step_count,omitempty"`
+	Tokens        int64                      `json:"tokens,omitempty"`
+	TotalTokens   int64                      `json:"total_tokens,omitempty"`
+}
+
+// decodedDispatchEvent holds the structured fields extracted from an
+// ipc.EventDispatchUpdated payload.
+type decodedDispatchEvent struct {
+	Dispatch      *store.Dispatch
+	DispatchID    string
+	Step          string
+	StepCount     int
+	Tokens        int64
+	ProgressEvent *ipc.DispatchProgressEvent
 }
 
 // itemEventPayload decodes either a bare store.Item or {"item": store.Item}.
@@ -135,6 +164,74 @@ type spaceEventPayload struct {
 type metricsEventPayload struct {
 	TodayMetrics *store.DailyMetricsSummary `json:"today_metrics,omitempty"`
 	Metrics      *store.DailyMetricsSummary `json:"metrics,omitempty"`
+}
+
+// watchEventPayload decodes either a bare store.ExternalWatch or {"watch": ...}.
+type watchEventPayload struct {
+	Watch *store.ExternalWatch `json:"watch,omitempty"`
+}
+
+// chiefInboxEventPayload decodes pending/dead-letter counts pushed by EventChiefInboxUpdated.
+type chiefInboxEventPayload struct {
+	PendingChiefInbox *int `json:"pending_chief_inbox,omitempty"`
+	PendingCount      *int `json:"pending_count,omitempty"`
+	Pending           *int `json:"pending,omitempty"`
+	DeadLetterCount   *int `json:"dead_letter_count,omitempty"`
+}
+
+// outboxEventPayload decodes cursor metadata pushed by EventOutboxUpdated.
+type outboxEventPayload struct {
+	OutboxSeq int64  `json:"outbox_seq,omitempty"`
+	Action    string `json:"action,omitempty"`
+}
+
+func decodeOutboxSeq(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var p outboxEventPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return 0, false
+	}
+	if p.OutboxSeq > 0 {
+		return p.OutboxSeq, true
+	}
+	return 0, false
+}
+
+func decodeWatchEvent(raw json.RawMessage) (*store.ExternalWatch, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var wrapped watchEventPayload
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Watch != nil && wrapped.Watch.ID != "" {
+		return wrapped.Watch, true
+	}
+	var bare store.ExternalWatch
+	if err := json.Unmarshal(raw, &bare); err == nil && bare.ID != "" {
+		return &bare, true
+	}
+	return nil, false
+}
+
+func decodeChiefInboxPending(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var p chiefInboxEventPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return 0, false
+	}
+	switch {
+	case p.PendingChiefInbox != nil:
+		return *p.PendingChiefInbox, true
+	case p.PendingCount != nil:
+		return *p.PendingCount, true
+	case p.Pending != nil:
+		return *p.Pending, true
+	default:
+		return 0, false
+	}
 }
 
 func decodeItemEvent(raw json.RawMessage) (*store.Item, bool) {
@@ -202,42 +299,61 @@ func decodeMetricsEvent(raw json.RawMessage) (*store.DailyMetricsSummary, bool) 
 	return nil, false
 }
 
-func decodeDispatchEvent(raw json.RawMessage) (disp *store.Dispatch, dispatchID string, step string, tokens int64) {
+func decodeDispatchEvent(raw json.RawMessage) decodedDispatchEvent {
+	var out decodedDispatchEvent
 	if len(raw) == 0 {
-		return nil, "", "", 0
+		return out
 	}
 	var p dispatchProgressPayload
 	if err := json.Unmarshal(raw, &p); err == nil {
-		step = strings.TrimSpace(p.CurrentStep)
-		if step == "" {
-			step = strings.TrimSpace(p.Step)
+		out.StepCount = p.StepCount
+		out.Tokens = p.Tokens
+		if out.Tokens == 0 {
+			out.Tokens = p.TotalTokens
 		}
-		if step == "" && p.ToolCall != nil {
+		if p.ProgressEvent != nil && (p.ProgressEvent.Kind != "" || p.ProgressEvent.Title != "" || p.ProgressEvent.Detail != "") {
+			evCopy := *p.ProgressEvent
+			out.ProgressEvent = &evCopy
+		}
+
+		out.Step = strings.TrimSpace(p.CurrentStep)
+		if out.Step == "" {
+			out.Step = strings.TrimSpace(p.Step)
+		}
+		if out.Step == "" && out.ProgressEvent != nil && out.ProgressEvent.Kind != "agent_message" {
+			out.Step = strings.TrimSpace(out.ProgressEvent.Title)
+		}
+		if out.Step == "" && p.ToolCall != nil {
 			title := strings.TrimSpace(p.ToolCall.Title)
 			name := strings.TrimSpace(p.ToolCall.Name)
 			switch {
 			case title != "":
-				step = title
+				out.Step = title
 			case name != "":
-				step = name
+				out.Step = name
 			}
 		}
-		tokens = p.Tokens
-		if tokens == 0 {
-			tokens = p.TotalTokens
+		if out.Step == "" && out.ProgressEvent != nil {
+			out.Step = strings.TrimSpace(out.ProgressEvent.Title)
 		}
+
 		if p.Dispatch != nil && p.Dispatch.ID != "" {
-			return p.Dispatch, p.Dispatch.ID, step, tokens
+			out.Dispatch = p.Dispatch
+			out.DispatchID = p.Dispatch.ID
+			return out
 		}
 		if p.DispatchID != "" {
-			dispatchID = p.DispatchID
+			out.DispatchID = p.DispatchID
 		} else if p.ID != "" {
-			dispatchID = p.ID
+			out.DispatchID = p.ID
+		} else if out.ProgressEvent != nil && out.ProgressEvent.DispatchID != "" {
+			out.DispatchID = out.ProgressEvent.DispatchID
 		}
 	}
 	var bare store.Dispatch
 	if err := json.Unmarshal(raw, &bare); err == nil && bare.ID != "" && bare.ItemID != "" {
-		return &bare, bare.ID, step, tokens
+		out.Dispatch = &bare
+		out.DispatchID = bare.ID
 	}
-	return nil, dispatchID, step, tokens
+	return out
 }
