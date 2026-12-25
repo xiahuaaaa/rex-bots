@@ -79,11 +79,15 @@ rex-bots doctor
 ```
 
 <details>
-<summary><strong>Default Rex keybindings &amp; lifecycle commands</strong></summary>
+<summary><strong>Rex Command Palette actions, opt-in keybindings &amp; lifecycle commands</strong></summary>
+
+By default, `rex-bots rex install` registers Command Palette actions (`Rex Bots: Needs You Inbox`, `Rex Bots: Go to bots Session`, `Rex Bots: Toggle Board`) and **binds zero shortcut keys**.
+
+To opt in to default shortcuts, run `rex-bots rex install --with-keys` (or pass `--inbox-key`, `--goto-key`, `--toggle-key` individually; `--no-keys` is kept for backwards compatibility):
 
 - `alt+cmd+b` — Open global `Needs You` inbox (`rex.ui.pick`)
 - `alt+cmd+g` — Jump to the `bots` Rex session (42% L2 Board / 58% Chief pane)
-- `alt+cmd+t` — Toggle floating `rex-bots ui` board
+- `alt+cmd+u` — Toggle floating `rex-bots ui` board
 - `rex-bots status` / `rex-bots down` — Inspect daemon & workers, or stop cleanly
 - `rex-bots rex uninstall` — Cleanly remove the managed Rex plugin block
 
@@ -101,6 +105,32 @@ Press **`?`** anywhere inside `rex-bots ui` to open the live shortcut overlay ge
 | `Tab` / `[` `]` | Switch pane / cycle Space | `l` | Open diff or plan in `leaf` |
 | `s` / `h` | `Step in` / `Hand back` | `m` / `p` | Local FF merge / Push & create PR |
 | `c` / `r` | Focus Chief / Refresh | `?` / `q` | Toggle shortcut overlay / Quit |
+
+---
+
+## Optional macOS iMessage Channel (Off by Default)
+
+`rex-bots` includes an **optional, macOS-only** attention channel for triaging `Needs You` items while away from your desk. It is **disabled by default** (`imessage.enabled: false`) — unless you explicitly enable it and set `self_handle`, `rex-bots` never reads `chat.db` or invokes `Messages.app`.
+
+- **What it reads**: When enabled on macOS, the daemon opens `~/Library/Messages/chat.db` **read-only** (requires granting **Full Disk Access** to the terminal/process running `rex-bots`) and strictly filters queries to your configured `self_handle` self-chat thread. Conversations with other contacts are never read.
+- **How it sends & receives**: Outbound notifications are sent via `Messages.app` (`osascript`) exclusively to `self_handle` (any other recipient fails closed) with a `[rex-bots]` prefix and body-hash echo suppression, and only after desktop idle time exceeds `idle_threshold_sec` (default `600`). Inbound replies or Tapbacks (e.g. 👍 approve / 👎 deny) in your self-chat are polled from `chat.db` to resolve `Needs You` items.
+- **Configuration** (`~/.local/share/rex-bots/config.json`, mode `0600`):
+
+```json
+{
+  "imessage": {
+    "enabled": true,
+    "self_handle": "you@example.com",
+    "idle_threshold_sec": 600,
+    "poll_interval_sec": 3
+  }
+}
+```
+
+- **Inspect & diagnose** (all read-only by default):
+  - `rex-bots channel status` — Show channel enabled/health state (never autostarts the daemon)
+  - `rex-bots channel doctor` — Read-only check of `self_handle`, Full Disk Access / `chat.db`, and `osascript` without sending any message
+  - `rex-bots channel test` — Dry-run validation by default (`--dry-run=true`); pass `--dry-run=false` to send a real test message to `self_handle`
 
 ---
 

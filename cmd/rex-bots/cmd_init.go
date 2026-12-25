@@ -104,7 +104,8 @@ func (a *app) cmdInit(args []string) error {
 		}
 		fmt.Fprintln(a.stdout, "-- Optional: save as ~/.config/rex/rex-bots.lua and require it from ~/.config/rex/init.lua:")
 		fmt.Fprintln(a.stdout, "--   local rb = require('rex-bots')")
-		fmt.Fprintln(a.stdout, "--   rb.setup({ inbox_key = 'alt+cmd+b', goto_key = 'alt+cmd+g', toggle_key = 'alt+cmd+t' })")
+		fmt.Fprintln(a.stdout, "--   rb.setup({}) -- Command Palette actions only (no shortcut keys)")
+		fmt.Fprintln(a.stdout, "--   -- Or opt in to shortcuts: rb.setup({ inbox_key = 'alt+cmd+b', goto_key = 'alt+cmd+g', toggle_key = 'alt+cmd+u' })")
 		fmt.Fprintln(a.stdout)
 		fmt.Fprint(a.stdout, rexassets.PluginLua)
 		if !strings.HasSuffix(rexassets.PluginLua, "\n") {
@@ -125,7 +126,7 @@ func (a *app) cmdInit(args []string) error {
 		fmt.Fprintf(a.stdout, "  bots session : %s\n", res.BotsSession)
 	}
 	fmt.Fprintln(a.stdout, "Note: global ~/.config/rex and ~/.gemini files were NOT modified.")
-	fmt.Fprintln(a.stdout, `Next: run "rex-bots rex install" then "rex-bots up" (or press alt+cmd+g / alt+cmd+t in Rex).`)
+	fmt.Fprintln(a.stdout, `Next: run "rex-bots rex install" then "rex-bots up" (pass --with-keys to opt in to default Rex shortcuts).`)
 	return nil
 }
 
