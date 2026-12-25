@@ -21,9 +21,9 @@ Ready-to-use submission copy, metadata, and release checklists for launching `re
   Adds [rex-bots](https://github.com/xiahuaaaa/rex-bots) — a single-binary Go orchestrator and Bubble Tea L2 dashboard built natively for Rex & Rex Remote.
 
   **Highlights**:
-  - Managed Rex Lua plugin via `rex-bots rex install` (cleanly removable with `rex-bots rex uninstall`)
+  - Managed Rex Lua plugin via `rex-bots rex install` (Command Palette only by default; opt-in shortcuts via `--with-keys`; cleanly removable with `rex-bots rex uninstall`)
   - Up to 4 isolated Git worktree workers with APFS clone-copy and `.git/info/exclude` `PreToolUse` guardrails
-  - OSC 7501 `Needs You` status badges + global `rex.ui.pick` inbox (`alt+cmd+b`)
+  - OSC 7501 `Needs You` status badges + global `rex.ui.pick` inbox (Command Palette or opt-in `alt+cmd+b`)
   - One-key `Step in` / `Hand back` takeover and `leaf` diff/plan review integration
   ```
 
@@ -53,19 +53,21 @@ Ready-to-use submission copy, metadata, and release checklists for launching `re
 # 1. Install rex-bots
 brew install xiahuaaaa/tap/rex-bots
 
-# 2. Install managed Rex plugin & launch the bots workspace
+# 2. Install managed Rex plugin (Command Palette only by default; pass --with-keys for shortcuts) & launch
 rex-bots rex install && rex-bots up
 
 # 3. Verify setup
 rex-bots doctor
 ```
 
-### Default Managed Keybindings
+### Opt-In Managed Keybindings (`rex-bots rex install --with-keys`)
+By default, `rex-bots rex install` binds **no shortcut keys** and only registers actions in the Rex Command Palette. Pass `--with-keys` to opt in to the recommended shortcut set (or bind individual keys via `--inbox-key`, `--goto-key`, `--toggle-key`):
+
 - `alt+cmd+b` — Open global `Needs You` inbox (`rex.ui.pick`)
 - `alt+cmd+g` — Jump to the `bots` Rex session (42% L2 Board / 58% Chief pane)
-- `alt+cmd+t` — Toggle floating `rex-bots ui` board
+- `alt+cmd+u` — Toggle floating `rex-bots ui` board
 
-*(All bindings are optional via `rex-bots rex install --no-keys` and cleanly removable via `rex-bots rex uninstall`.)*
+*(Cleanly removable at any time via `rex-bots rex uninstall`; `--no-keys` remains accepted for backwards compatibility.)*
 
 ---
 

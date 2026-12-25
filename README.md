@@ -79,11 +79,19 @@ rex-bots doctor
 ```
 
 <details>
-<summary><strong>Default Rex keybindings &amp; lifecycle commands</strong></summary>
+<summary><strong>Rex Command Palette actions, optional keybindings &amp; lifecycle commands</strong></summary>
+
+By default, `rex-bots rex install` binds **no shortcut keys** — it registers all three actions in Rex's Command Palette (`Rex Bots: Needs You Inbox`, `Rex Bots: Go to bots Session`, `Rex Bots: Toggle Board`).
+
+To opt in to the recommended shortcut set (or bind individual keys with `--inbox-key`, `--goto-key`, `--toggle-key`):
+
+```bash
+rex-bots rex install --with-keys
+```
 
 - `alt+cmd+b` — Open global `Needs You` inbox (`rex.ui.pick`)
 - `alt+cmd+g` — Jump to the `bots` Rex session (42% L2 Board / 58% Chief pane)
-- `alt+cmd+t` — Toggle floating `rex-bots ui` board
+- `alt+cmd+u` — Toggle floating `rex-bots ui` board
 - `rex-bots status` / `rex-bots down` — Inspect daemon & workers, or stop cleanly
 - `rex-bots rex uninstall` — Cleanly remove the managed Rex plugin block
 
@@ -101,6 +109,46 @@ Press **`?`** anywhere inside `rex-bots ui` to open the live shortcut overlay ge
 | `Tab` / `[` `]` | Switch pane / cycle Space | `l` | Open diff or plan in `leaf` |
 | `s` / `h` | `Step in` / `Hand back` | `m` / `p` | Local FF merge / Push & create PR |
 | `c` / `r` | Focus Chief / Refresh | `?` / `q` | Toggle shortcut overlay / Quit |
+
+---
+
+## Optional macOS iMessage Channel (Off by Default)
+
+`rex-bots` includes an optional macOS-only iMessage self-chat channel (`internal/imessage`) for receiving `Needs You` alerts and sending quick approval replies while away from your desk.
+
+- **Off by default**: Completely disabled unless you explicitly enable it in `~/.local/share/rex-bots/config.json`.
+- **What it reads**: Opens `~/Library/Messages/chat.db` in **read-only** SQLite mode (macOS only; requires Full Disk Access). Queries are strictly filtered at the SQL layer to your configured `self_handle` self-chat thread (`chat_identifier = self_handle AND service_name = 'iMessage'`) — it never reads other contacts' chats.
+- **How it sends**: Delivers `Needs You` notifications (prefixed with `[rex-bots]`) and receives your approval replies through local `Messages.app` (`osascript` via static stdin script + `argv`) exclusively to `self_handle`, failing closed for any other recipient.
+
+### Enable & Verify
+
+Add an `"imessage"` block to `~/.local/share/rex-bots/config.json` (mode `0600`) using your own Apple ID email or phone number:
+
+```json
+{
+  "imessage": {
+    "enabled": true,
+    "self_handle": "+15550100000"
+  }
+}
+```
+
+*(You can also use an Apple ID email such as `"you@example.com"`.)*
+
+Inspect and verify the channel safely before sending any real message:
+
+```bash
+# Show channel configuration & status (read-only; never autostarts daemon)
+rex-bots channel status
+
+# Run strictly read-only diagnostics (self_handle, Full Disk Access / chat.db, osascript)
+rex-bots channel doctor
+
+# Validate formatting & readiness (defaults to --dry-run=true; never sends a real message)
+rex-bots channel test
+```
+
+Pass `--dry-run=false` to `rex-bots channel test` only when you want to send a real connectivity message to your own `self_handle`.
 
 ---
 

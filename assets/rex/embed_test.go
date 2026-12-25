@@ -179,19 +179,29 @@ setfenv(fn, env)
 local mod = fn()
 assert(type(mod) == "table" and type(mod.setup) == "function", "plugin must return table with setup()")
 
--- 1. setup with array bin + keys (matches dofile(...).setup({ bin = { "/opt/bin/rex-bots" }, ... }))
+-- 0. setup() with no args or bin-only binds NO keys while registering all 3 Command Palette actions
+mod.setup()
+assert(recorded_actions["rex_bots_inbox"], "missing rex_bots_inbox after no-arg setup()")
+assert(recorded_actions["rex_bots_goto"], "missing rex_bots_goto after no-arg setup()")
+assert(recorded_actions["rex_bots_toggle_board"], "missing rex_bots_toggle_board after no-arg setup()")
+assert(next(recorded_binds) == nil, "no-arg setup() must not bind any keys")
+
+mod.setup({ bin = { "/opt/bin/rex-bots" } })
+assert(next(recorded_binds) == nil, "bin-only setup() must not bind any keys")
+
+-- 1. setup with array bin + opt-in keys (matches dofile(...).setup({ bin = { "/opt/bin/rex-bots" }, ... }))
 mod.setup({
   bin = { "/opt/bin/rex-bots" },
   inbox_key = "alt+cmd+b",
   goto_key = "alt+cmd+g",
-  toggle_key = "alt+cmd+t",
+  toggle_key = "alt+cmd+u",
 })
 assert(recorded_actions["rex_bots_inbox"], "missing rex_bots_inbox")
 assert(recorded_actions["rex_bots_goto"], "missing rex_bots_goto")
 assert(recorded_actions["rex_bots_toggle_board"], "missing rex_bots_toggle_board")
 assert(recorded_binds["alt+cmd+b"] == "rex_bots_inbox", "missing inbox_key bind")
 assert(recorded_binds["alt+cmd+g"] == "rex_bots_goto", "missing goto_key bind")
-assert(recorded_binds["alt+cmd+t"] == "rex_bots_toggle_board", "missing toggle_key bind")
+assert(recorded_binds["alt+cmd+u"] == "rex_bots_toggle_board", "missing toggle_key bind")
 
 -- 2. Local invocation (ctx.server == nil) uses opts.bin and omits exit.on_completion=false
 recorded_actions["rex_bots_inbox"].run({ session_id = "s1" })

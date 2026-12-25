@@ -21,6 +21,7 @@ rex-bots/
 │   ├── guard/                    # 确定性安全护栏：命令/路径拦截规则、fenceQuotedText 不可信围栏、PTY 原子投递守卫
 │   ├── orchestrator/             # 核心状态机：Spaces / working_state / Items / Dispatch 并发槽位(≤4) / 独立核验硬锁 / Attention 路由
 │   ├── rexbridge/                # 单常驻 rex do --all Lua Observer、session 布局管理、OSC 7501 状态发射、leaf 拉起
+│   ├── imessage/                 # 可选 macOS iMessage 自对话通知通道（默认关闭，只读 chat.db + osascript 仅发 self_handle）
 │   ├── ipc/                      # 本地 Unix Socket JSON-RPC 2.0 + NDJSON 实时事件订阅（L2 与未来 L3 共用同一契约）
 │   └── tui/                      # L2 Bubble Tea 自定义看板 TUI（Spaces / Workers / Needs You / Attention 仪表盘）
 ├── assets/
@@ -35,6 +36,7 @@ rex-bots/
 ### 1.2 运行时数据目录（不侵入用户其他配置）
 ```text
 ~/.local/share/rex-bots/          # 可由 REX_BOTS_HOME 覆盖（测试与多实例完全隔离）
+├── config.json                   # 运行时配置（权限 0600，如可选 imessage 通道；默认全部安全关闭）
 ├── state.sqlite                  # 单一结构化真源（WAL 模式）
 ├── daemon.sock                   # 本地 Unix Socket（权限 0600，路径长度 < 90B 防 103B 上限）
 ├── daemon.pid
@@ -279,6 +281,26 @@ type SessionHandle interface {
 3. **跨 Mac / iOS 的超薄 Lua 插件（`assets/rex/rex-bots.lua`，<150 行）**：
    - 提供 `rex_bots_inbox`（快捷键如 `alt+cmd+b`）：调用 **`rex.exec.session({ "rex-bots", "inbox", "--json" })`**（确保无论在 Mac mini 还是 MacBook Remote，命令始终跑在宿主机 Mac mini！）→ 喂给原生 `rex.ui.pick` → 选中后根据动作调 `rex.exec.session({ "rex-bots", "decide" / "step-in" / "review", ... })`。
    - 提供 `rex_bots_goto`：一键切到 Mac mini 的 `bots` Session（多客户端连接时按 `rexboard` PR #184 策略遍历处理 `AMBIGUOUS_CLIENT`）。
+
+### 3.6 可选 macOS iMessage 自对话通道（`internal/imessage`，默认关闭）
+
+为支持离桌场景下的 `Needs You` 提醒与快速审批，二进制内置了可选的 macOS iMessage 自对话（Self-chat）通道（`internal/imessage` 与 `cmd/rex-bots/cmd_channel.go`），严守最小权限与 fail-closed 边界：
+
+1. **默认关闭**：`DefaultRuntimeConfig()` 中 `imessage.enabled = false`、`self_handle = ""`。未在 `~/.local/share/rex-bots/config.json`（权限 `0600`）显式启用前，守护进程不会打开 `chat.db` 或调用 `osascript`。
+2. **只读 SQLite 读取范围**：仅在 macOS 上以只读模式（`mode=ro`）打开 `~/Library/Messages/chat.db`（需授予 Full Disk Access），并在 SQL 查询层强制过滤 `chat_identifier = self_handle AND service_name = 'iMessage'`，**绝不读取任何其他联系人的聊天记录**。
+3. **仅向 `self_handle` 发送**：`AppleScriptTransport` 通过 `osascript - <handle> <text>` 将静态 AppleScript 从 stdin 传入并用 `on run argv` 传参（避免脚本注入），仅向配置的 `self_handle` 发送带 `[rex-bots]` 前缀的 `Needs You` 通知并配合回声抑制（SHA-256 指纹 + 前缀匹配）接收审批回复/Tapback；对任何非 `self_handle` 收件人直接 fail-closed 拒绝。
+4. **启用配置示例（脱敏占位符）与只读校验命令**：
+   ```json
+   {
+     "imessage": {
+       "enabled": true,
+       "self_handle": "+15550100000"
+     }
+   }
+   ```
+   - `rex-bots channel status`：只读查看通道配置与健康状态（绝不自动拉起守护进程）；
+   - `rex-bots channel doctor`：严格只读诊断 `self_handle`、Full Disk Access / `chat.db` 可读性与 `osascript` 可用性（不发任何消息）；
+   - `rex-bots channel test`：默认 `--dry-run=true`，仅校验消息格式与就绪度而不发送真实消息（需显式传入 `--dry-run=false` 才会向 `self_handle` 发送测试消息）。
 
 ---
 

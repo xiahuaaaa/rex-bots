@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -24,7 +25,7 @@ const (
 
 	defaultRexInboxKey  = "alt+cmd+b"
 	defaultRexGotoKey   = "alt+cmd+g"
-	defaultRexToggleKey = "alt+cmd+t"
+	defaultRexToggleKey = "alt+cmd+u"
 
 	rexDirPerm  os.FileMode = 0o755
 	rexFilePerm os.FileMode = 0o644
@@ -125,16 +126,22 @@ func (a *app) cmdRexInstall(args []string) error {
 	fs := newFlagSet("rex install", a.stderr)
 	configDirFlag := fs.String("config-dir", "", "Rex config directory (default ~/.config/rex)")
 	binFlag := fs.String("bin", "", "Path or command name of rex-bots binary for setup({ bin = ... })")
-	inboxKey := fs.String("inbox-key", defaultRexInboxKey, "Keybinding for rex_bots_inbox (empty to skip)")
-	gotoKey := fs.String("goto-key", defaultRexGotoKey, "Keybinding for rex_bots_goto (empty to skip)")
-	toggleKey := fs.String("toggle-key", defaultRexToggleKey, "Keybinding for rex_bots_toggle_board (empty to skip)")
-	noKeys := fs.Bool("no-keys", false, "Register actions in Command Palette without binding any shortcut keys")
+	withKeys := fs.Bool("with-keys", false, fmt.Sprintf("Opt in to recommended shortcut keys (%s, %s, %s)", defaultRexInboxKey, defaultRexGotoKey, defaultRexToggleKey))
+	inboxKey := fs.String("inbox-key", "", fmt.Sprintf("Keybinding for rex_bots_inbox (opt-in; --with-keys default: %s)", defaultRexInboxKey))
+	gotoKey := fs.String("goto-key", "", fmt.Sprintf("Keybinding for rex_bots_goto (opt-in; --with-keys default: %s)", defaultRexGotoKey))
+	toggleKey := fs.String("toggle-key", "", fmt.Sprintf("Keybinding for rex_bots_toggle_board (opt-in; --with-keys default: %s)", defaultRexToggleKey))
+	noKeys := fs.Bool("no-keys", false, "Skip all shortcut keybindings (default behavior; overrides --with-keys for backwards compatibility)")
 	dryRun := fs.Bool("dry-run", false, "Preview changes without modifying disk or reloading Rex")
 	noReload := fs.Bool("no-reload", false, "Skip `rex --autostart=false config reload`")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
+
+	explicitFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
 
 	cfgDir, err := resolveRexConfigDir(*configDirFlag)
 	if err != nil {
@@ -158,9 +165,20 @@ func (a *app) cmdRexInstall(args []string) error {
 		PluginHash: pluginHash,
 	}
 	if !*noKeys {
-		opts.InboxKey = strings.TrimSpace(*inboxKey)
-		opts.GotoKey = strings.TrimSpace(*gotoKey)
-		opts.ToggleKey = strings.TrimSpace(*toggleKey)
+		if *withKeys {
+			opts.InboxKey = defaultRexInboxKey
+			opts.GotoKey = defaultRexGotoKey
+			opts.ToggleKey = defaultRexToggleKey
+		}
+		if explicitFlags["inbox-key"] {
+			opts.InboxKey = strings.TrimSpace(*inboxKey)
+		}
+		if explicitFlags["goto-key"] {
+			opts.GotoKey = strings.TrimSpace(*gotoKey)
+		}
+		if explicitFlags["toggle-key"] {
+			opts.ToggleKey = strings.TrimSpace(*toggleKey)
+		}
 	}
 	block := renderRexManagedBlock(opts)
 
@@ -231,10 +249,12 @@ func (a *app) cmdRexInstall(args []string) error {
 	if res.ReloadNote != "" {
 		fmt.Fprintf(a.stdout, "Rex reload: %s\n", res.ReloadNote)
 	}
-	if *noKeys {
+	if opts.GotoKey != "" && opts.ToggleKey != "" {
+		fmt.Fprintf(a.stdout, "Next: run \"rex-bots up\" (or press %s / %s in Rex to auto-start).\n", opts.GotoKey, opts.ToggleKey)
+	} else if opts.InboxKey != "" || opts.GotoKey != "" || opts.ToggleKey != "" {
 		fmt.Fprintln(a.stdout, `Next: run "rex-bots up" to start the daemon and set up the bots workspace.`)
 	} else {
-		fmt.Fprintln(a.stdout, `Next: run "rex-bots up" (or press alt+cmd+g / alt+cmd+t in Rex to auto-start).`)
+		fmt.Fprintln(a.stdout, `Next: run "rex-bots up" to start the daemon and set up the bots workspace (or run "Rex Bots" actions from Rex Command Palette; pass --with-keys to bind shortcuts).`)
 	}
 	return nil
 }
