@@ -112,10 +112,57 @@ type PermissionHandler func(ctx context.Context, req PermissionRequest) (optionI
 // UpdateHandler receives real-time session update notifications in arrival order.
 type UpdateHandler func(ev SessionUpdate)
 
+// HarnessCaps describes the runtime capabilities supported by a HarnessAdapter.
+type HarnessCaps struct {
+	SupportsACP             bool   `json:"supportsAcp"`
+	SupportsHostPermissions bool   `json:"supportsHostPermissions"`
+	SupportsPreToolHooks    bool   `json:"supportsPreToolHooks"`
+	SupportsResume          bool   `json:"supportsResume"`
+	SupportsSandbox         bool   `json:"supportsSandbox"`
+	SupportsThoughtLevel    bool   `json:"supportsThoughtLevel"`
+	SupportsModelSelect     bool   `json:"supportsModelSelect"`
+	BinaryName              string `json:"binaryName"`
+}
+
 // HarnessAdapter creates and attaches to agent sessions for a specific CLI runtime.
 type HarnessAdapter interface {
 	Name() string
 	StartSession(ctx context.Context, spec SessionSpec, onPerm PermissionHandler, onUpdate UpdateHandler) (SessionHandle, error)
+}
+
+// CapableAdapter is a companion interface implemented by all first-class adapters
+// to expose capability negotiation and interactive Step-in command construction,
+// while preserving backwards compatibility with minimal HarnessAdapter mocks.
+type CapableAdapter interface {
+	HarnessAdapter
+	Capabilities() HarnessCaps
+	InteractiveCommand(sessionID, cwd string) []string
+}
+
+// CapabilitiesOf returns the HarnessCaps of a HarnessAdapter if it implements
+// CapableAdapter, or a conservative default with BinaryName set to a.Name().
+func CapabilitiesOf(a HarnessAdapter) HarnessCaps {
+	if a == nil {
+		return HarnessCaps{}
+	}
+	if ca, ok := a.(CapableAdapter); ok {
+		return ca.Capabilities()
+	}
+	return HarnessCaps{
+		BinaryName: a.Name(),
+	}
+}
+
+// InteractiveCommandOf returns the interactive handoff command for a HarnessAdapter
+// if it implements CapableAdapter, or nil otherwise.
+func InteractiveCommandOf(a HarnessAdapter, sessionID, cwd string) []string {
+	if a == nil {
+		return nil
+	}
+	if ca, ok := a.(CapableAdapter); ok {
+		return ca.InteractiveCommand(sessionID, cwd)
+	}
+	return nil
 }
 
 // SessionHandle manages one live agent session lifecycle.

@@ -19,10 +19,13 @@ const (
 	// BranchPrefix namespaces all worktree branches managed by rex-bots.
 	BranchPrefix = "rexbots/"
 
-	guardRelDir    = ".agents"
-	hooksRelPath   = ".agents/hooks.json"
-	scriptRelPath  = ".agents/rexbots-guard.sh"
-	excludeHeading = "# rex-bots local guard excludes"
+	guardRelDir           = ".agents"
+	hooksRelPath          = ".agents/hooks.json"
+	scriptRelPath         = ".agents/rexbots-guard.sh"
+	claudeGuardRelDir     = ".claude"
+	claudeSettingsRelPath = ".claude/settings.json"
+	claudeScriptRelPath   = ".claude/rexbots-guard.sh"
+	excludeHeading        = "# rex-bots local guard excludes"
 )
 
 var (
@@ -84,10 +87,15 @@ type CreateSpec struct {
 	// Missing directories in RepoPath are skipped.
 	SharedIgnoredDirs []string
 
-	// InjectGuard controls whether local .agents/hooks.json + .agents/rexbots-guard.sh
+	// InjectGuard controls whether local harness PreToolUse guard files
 	// + git info/exclude rules are installed. Defaults to true when HookCommand
 	// or HookScript is non-empty.
 	InjectGuard bool
+
+	// Harness specifies which agent harness will run in this worktree
+	// ("agy", "claude", "codex", "gemini", "opencode"). Empty defaults to "agy".
+	// Harnesses that do not support PreToolUse hooks skip file injection cleanly.
+	Harness string
 
 	// HookCommand is the binary + optional arguments invoked by .agents/rexbots-guard.sh
 	// (for example, `rex-bots guard-hook --role worker`). Prefer HookArgs when the
@@ -222,18 +230,16 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (*Worktree, error
 		return nil, fmt.Errorf("worktree: prepare parent dir: %w", err)
 	}
 
-	injectGuard := spec.InjectGuard || strings.TrimSpace(spec.HookCommand) != "" || len(spec.HookArgs) > 0 || strings.TrimSpace(spec.HookScript) != ""
+	harnessName := normalizeHarnessName(spec.Harness)
+	injectGuard := (spec.InjectGuard || strings.TrimSpace(spec.HookCommand) != "" || len(spec.HookArgs) > 0 || strings.TrimSpace(spec.HookScript) != "") && harnessSupportsPreToolHooks(harnessName)
 	if injectGuard {
 		// Fail fast before creating the worktree if baseRef already tracks guard files.
-		if tracked, err := isTrackedInRef(ctx, repoRoot, baseRef, hooksRelPath); err != nil {
-			return nil, err
-		} else if tracked {
-			return nil, fmt.Errorf("%w: %s is already tracked in %s", ErrTrackedHooksConflict, hooksRelPath, baseRef)
-		}
-		if tracked, err := isTrackedInRef(ctx, repoRoot, baseRef, scriptRelPath); err != nil {
-			return nil, err
-		} else if tracked {
-			return nil, fmt.Errorf("%w: %s is already tracked in %s", ErrTrackedHooksConflict, scriptRelPath, baseRef)
+		for _, rel := range guardRelPathsForHarness(harnessName) {
+			if tracked, err := isTrackedInRef(ctx, repoRoot, baseRef, rel); err != nil {
+				return nil, err
+			} else if tracked {
+				return nil, fmt.Errorf("%w: %s is already tracked in %s", ErrTrackedHooksConflict, rel, baseRef)
+			}
 		}
 	}
 
@@ -293,7 +299,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (*Worktree, error
 
 	var excludeFile string
 	if injectGuard {
-		excludeFile, err = injectLocalGuard(ctx, wtPath, spec.HookArgs, spec.HookCommand, spec.HookScript)
+		excludeFile, err = injectLocalGuardForHarness(ctx, wtPath, harnessName, spec.HookArgs, spec.HookCommand, spec.HookScript)
 		if err != nil {
 			rollback()
 			return nil, err
@@ -317,7 +323,184 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (*Worktree, error
 // so `git status --porcelain` remains clean. It refuses to overwrite tracked or
 // pre-existing unmanaged `.agents/hooks.json` files.
 func InjectLocalGuard(ctx context.Context, worktreePath, hookCommand, hookScript string) (string, error) {
-	return injectLocalGuard(ctx, worktreePath, nil, hookCommand, hookScript)
+	return injectLocalGuardForHarness(ctx, worktreePath, "agy", nil, hookCommand, hookScript)
+}
+
+// InjectLocalGuardForHarness installs harness-appropriate PreToolUse guard files
+// (`.agents/hooks.json` for agy, `.claude/settings.json` for claude) excluded via
+// `.git/info/exclude`. For harnesses without PreToolUse hook support, it is a no-op.
+func InjectLocalGuardForHarness(ctx context.Context, worktreePath, harnessName, hookCommand, hookScript string) (string, error) {
+	return injectLocalGuardForHarness(ctx, worktreePath, harnessName, nil, hookCommand, hookScript)
+}
+
+func normalizeHarnessName(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "" {
+		return "agy"
+	}
+	return n
+}
+
+func harnessSupportsPreToolHooks(harnessName string) bool {
+	switch normalizeHarnessName(harnessName) {
+	case "codex", "gemini", "opencode":
+		return false
+	default:
+		return true
+	}
+}
+
+func guardRelPathsForHarness(harnessName string) []string {
+	switch normalizeHarnessName(harnessName) {
+	case "claude":
+		return []string{claudeSettingsRelPath, claudeScriptRelPath}
+	case "codex", "gemini", "opencode":
+		return nil
+	default:
+		return []string{hooksRelPath, scriptRelPath}
+	}
+}
+
+func injectLocalGuardForHarness(ctx context.Context, worktreePath, harnessName string, hookArgs []string, hookCommand, hookScript string) (string, error) {
+	h := normalizeHarnessName(harnessName)
+	if !harnessSupportsPreToolHooks(h) {
+		return "", nil
+	}
+	if h == "claude" {
+		return injectClaudeLocalGuard(ctx, worktreePath, hookArgs, hookCommand, hookScript)
+	}
+	return injectLocalGuard(ctx, worktreePath, hookArgs, hookCommand, hookScript)
+}
+
+func injectClaudeLocalGuard(ctx context.Context, worktreePath string, hookArgs []string, hookCommand, hookScript string) (string, error) {
+	wtAbs, err := filepath.Abs(strings.TrimSpace(worktreePath))
+	if err != nil {
+		return "", fmt.Errorf("worktree: resolve path: %w", err)
+	}
+
+	for _, rel := range []string{claudeSettingsRelPath, claudeScriptRelPath} {
+		tracked, err := isTrackedInWorktree(ctx, wtAbs, rel)
+		if err != nil {
+			return "", err
+		}
+		if tracked {
+			return "", fmt.Errorf("%w: %s is tracked in worktree %s", ErrTrackedHooksConflict, rel, wtAbs)
+		}
+	}
+
+	claudeDir := filepath.Join(wtAbs, claudeGuardRelDir)
+	scriptAbs := filepath.Join(wtAbs, claudeScriptRelPath)
+	settingsAbs := filepath.Join(wtAbs, claudeSettingsRelPath)
+	for _, p := range []string{claudeDir, scriptAbs, settingsAbs} {
+		if info, err := os.Lstat(p); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing to write through symlink %s", ErrInvalidSpec, p)
+		}
+	}
+
+	// Refuse to silently overwrite an existing untracked, unmanaged .claude/settings.json.
+	if rawExisting, err := os.ReadFile(settingsAbs); err == nil {
+		trimmed := bytes.TrimSpace(rawExisting)
+		if len(trimmed) > 0 && !isManagedClaudeSettingsJSON(trimmed) {
+			return "", fmt.Errorf("%w: untracked unmanaged %s already exists in %s", ErrTrackedHooksConflict, claudeSettingsRelPath, wtAbs)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("worktree: inspect existing %s: %w", claudeSettingsRelPath, err)
+	}
+
+	scriptContent, err := resolveGuardScriptContent(hookArgs, hookCommand, hookScript)
+	if err != nil {
+		return "", err
+	}
+
+	settingsBytes, err := renderClaudeSettingsJSON("./" + claudeScriptRelPath)
+	if err != nil {
+		return "", fmt.Errorf("worktree: render claude settings.json: %w", err)
+	}
+
+	excludePath, err := resolveExcludePath(ctx, wtAbs)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureExcludeEntries(excludePath, []string{claudeSettingsRelPath, claudeScriptRelPath}); err != nil {
+		return "", err
+	}
+
+	if err := config.EnsureDir(claudeDir, config.DirPerm); err != nil {
+		return "", fmt.Errorf("worktree: mkdir .claude: %w", err)
+	}
+	if err := config.WriteFileAtomic(scriptAbs, []byte(scriptContent), 0o700); err != nil {
+		return "", fmt.Errorf("worktree: write claude guard script: %w", err)
+	}
+	if err := config.WriteFileAtomic(settingsAbs, settingsBytes, config.FilePerm); err != nil {
+		return "", fmt.Errorf("worktree: write claude settings.json: %w", err)
+	}
+
+	return excludePath, nil
+}
+
+func resolveGuardScriptContent(hookArgs []string, hookCommand, hookScript string) (string, error) {
+	if strings.TrimSpace(hookScript) != "" {
+		return hookScript, nil
+	}
+	argv := hookArgs
+	if len(argv) == 0 {
+		cmdStr := strings.TrimSpace(hookCommand)
+		if cmdStr == "" {
+			argv = []string{"rex-bots", "guard-hook", "--role", "worker"}
+		} else {
+			var parseErr error
+			argv, parseErr = parseSafeHookCommand(cmdStr)
+			if parseErr != nil {
+				return "", parseErr
+			}
+		}
+	}
+	return renderCommandWrapperScript(argv)
+}
+
+func isManagedClaudeSettingsJSON(raw []byte) bool {
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &parsed); err != nil || len(parsed) != 1 {
+		return false
+	}
+	hooksRaw, ok := parsed["hooks"]
+	if !ok {
+		return false
+	}
+	var hooks struct {
+		PreToolUse []hookMatcherGroup `json:"PreToolUse"`
+	}
+	if err := json.Unmarshal(hooksRaw, &hooks); err != nil || len(hooks.PreToolUse) != 1 {
+		return false
+	}
+	if len(hooks.PreToolUse[0].Hooks) != 1 {
+		return false
+	}
+	return strings.Contains(hooks.PreToolUse[0].Hooks[0].Command, "rexbots-guard.sh")
+}
+
+func renderClaudeSettingsJSON(command string) ([]byte, error) {
+	cfg := map[string]any{
+		"hooks": map[string]any{
+			"PreToolUse": []hookMatcherGroup{
+				{
+					Matcher: "*",
+					Hooks: []hookHandlerEntry{
+						{
+							Type:    "command",
+							Command: command,
+							Timeout: 15,
+						},
+					},
+				},
+			},
+		},
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
 }
 
 func injectLocalGuard(ctx context.Context, worktreePath string, hookArgs []string, hookCommand, hookScript string) (string, error) {

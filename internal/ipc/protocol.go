@@ -320,8 +320,10 @@ type DispatchStepInParams struct {
 
 type DispatchStepInResult struct {
 	DispatchID     string              `json:"dispatch_id"`
+	Harness        string              `json:"harness,omitempty"`
 	ConversationID string              `json:"conversation_id"`
 	WorktreePath   string              `json:"worktree_path"`
+	Command        []string            `json:"command,omitempty"`
 	RexBlockID     string              `json:"rex_block_id,omitempty"`
 	State          store.DispatchState `json:"state"`
 }
@@ -469,6 +471,7 @@ type DispatchStartParams struct {
 	ItemID          string             `json:"item_id"`
 	RepoPath        string             `json:"repo_path,omitempty"`
 	Role            store.DispatchRole `json:"role"`
+	Harness         string             `json:"harness,omitempty"`
 	Model           string             `json:"model,omitempty"`
 	ThoughtLevel    store.ThoughtLevel `json:"thought_level,omitempty"`
 	Mode            store.DispatchMode `json:"mode,omitempty"`
@@ -481,6 +484,7 @@ type DispatchStartParams struct {
 
 type DispatchReviewParams struct {
 	OfDispatchID string             `json:"of_dispatch_id"`
+	Harness      string             `json:"harness,omitempty"`
 	Model        string             `json:"model,omitempty"`
 	ThoughtLevel store.ThoughtLevel `json:"thought_level,omitempty"`
 	Goal         string             `json:"goal,omitempty"`

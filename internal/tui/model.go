@@ -2068,13 +2068,22 @@ func (m Model) BoardStatusSummary() rexbridge.BoardStatusSummary {
 		RunningWorkers: m.activeSlots,
 		NeedsYouCount:  len(ny),
 	}
-	if len(ny) > 0 && ny[0].Item != nil {
-		summary.FirstNeedsYouTitle = ny[0].Item.Title
-		switch ny[0].Item.NeedsYouKind {
-		case store.NeedsYouPermission:
-			summary.FirstNeedsYouKind = rexbridge.OSCKindPermission
-		default:
-			summary.FirstNeedsYouKind = rexbridge.OSCKindQuestion
+	if len(ny) > 0 {
+		chosen := ny[0]
+		for _, row := range ny {
+			if row.Item != nil && row.Item.NeedsYouKind == store.NeedsYouPermission {
+				chosen = row
+				break
+			}
+		}
+		if chosen.Item != nil {
+			summary.FirstNeedsYouTitle = chosen.Item.Title
+			switch chosen.Item.NeedsYouKind {
+			case store.NeedsYouPermission:
+				summary.FirstNeedsYouKind = rexbridge.OSCKindPermission
+			default:
+				summary.FirstNeedsYouKind = rexbridge.OSCKindQuestion
+			}
 		}
 	}
 	return summary

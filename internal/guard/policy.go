@@ -893,7 +893,7 @@ func EvaluateWorker(input PreToolUseInput, cfg WorkerPolicyConfig) Verdict {
 		rcfg.AllowedWriteRoots = append(rcfg.AllowedWriteRoots, sessionBrainDir)
 	}
 
-	// Hard deny any attempt to tamper with local guard hook files or the .agents/ directory inside the workspace.
+	// Hard deny any attempt to tamper with local guard hook files (.agents/ or .claude/) inside the workspace.
 	isWorkerGuardFile := func(target string) bool {
 		if strings.TrimSpace(cfg.WorktreeRoot) == "" || strings.TrimSpace(target) == "" {
 			return false
@@ -905,6 +905,11 @@ func EvaluateWorker(input PreToolUseInput, cfg WorkerPolicyConfig) Verdict {
 		}
 		agentsDir := filepath.Join(wsRoot, ".agents")
 		if isWithinDir(resolved, agentsDir) {
+			return true
+		}
+		claudeDir := filepath.Join(wsRoot, ".claude")
+		if resolved == filepath.Join(claudeDir, "settings.json") ||
+			resolved == filepath.Join(claudeDir, "rexbots-guard.sh") {
 			return true
 		}
 		hooksPath := filepath.Join(agentsDir, "hooks.json")

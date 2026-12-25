@@ -462,6 +462,18 @@ type StepInResult struct {
 // other session or active window.
 func (b *Bridge) StepInAgy(ctx context.Context, conversationID, worktreePath string) (StepInResult, error) {
 	convID := strings.TrimSpace(conversationID)
+	if err := validateSafeArg("conversationID", convID); err != nil {
+		return StepInResult{}, err
+	}
+	cmd := []string{b.cfg.AgyBinary, "--conversation", convID}
+	return b.StepInCommand(ctx, "agy", convID, worktreePath, cmd)
+}
+
+// StepInCommand opens an interactive agent CLI takeover pane inside the `bots`
+// session at worktreePath using the provided command argv, without stealing
+// focus from any other session or active window.
+func (b *Bridge) StepInCommand(ctx context.Context, harnessName, conversationID, worktreePath string, command []string) (StepInResult, error) {
+	convID := strings.TrimSpace(conversationID)
 	wt := strings.TrimSpace(worktreePath)
 	if err := validateSafeArg("conversationID", convID); err != nil {
 		return StepInResult{}, err
@@ -469,8 +481,22 @@ func (b *Bridge) StepInAgy(ctx context.Context, conversationID, worktreePath str
 	if wt == "" || containsControlRune(wt) {
 		return StepInResult{}, errors.New("rexbridge: worktreePath must be non-empty and contain no control characters")
 	}
+	if len(command) == 0 {
+		return StepInResult{}, errors.New("rexbridge: step-in command must not be empty")
+	}
+	cmd := make([]string, len(command))
+	for i, arg := range command {
+		if containsControlRune(arg) {
+			return StepInResult{}, errors.New("rexbridge: step-in command argument contains control characters")
+		}
+		cmd[i] = arg
+	}
 
-	cmd := []string{b.cfg.AgyBinary, "--conversation", convID}
+	labelPrefix := strings.ToLower(strings.TrimSpace(harnessName))
+	if labelPrefix == "" {
+		labelPrefix = "agy"
+	}
+
 	if b.cfg.DryRun {
 		return StepInResult{
 			SessionID:      "dry-run:session:" + b.cfg.BotsSessionLabel,
@@ -497,7 +523,7 @@ func (b *Bridge) StepInAgy(ctx context.Context, conversationID, worktreePath str
 		"layout": map[string]any{
 			"block": map[string]any{
 				"flavor": terminalShellFlavor,
-				"label":  "agy-" + tag,
+				"label":  labelPrefix + "-" + tag,
 				"options": map[string]any{
 					"cwd":     wt,
 					"command": cmd,

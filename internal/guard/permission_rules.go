@@ -142,7 +142,12 @@ func (ec workerEvalCtx) isWorkerGuardFile(target string) bool {
 		return false
 	}
 	agentsDir := filepath.Join(ec.wsRoot, ".agents")
-	return isWithinDir(resolved, agentsDir)
+	if isWithinDir(resolved, agentsDir) {
+		return true
+	}
+	claudeDir := filepath.Join(ec.wsRoot, ".claude")
+	return resolved == filepath.Join(claudeDir, "settings.json") ||
+		resolved == filepath.Join(claudeDir, "rexbots-guard.sh")
 }
 
 func (ec workerEvalCtx) hitsProtected(target string, isRead bool) (bool, string) {

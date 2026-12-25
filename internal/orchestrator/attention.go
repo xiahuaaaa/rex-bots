@@ -41,6 +41,13 @@ type RexController interface {
 	AnyClientActive(ctx context.Context) bool
 }
 
+// RexStepInCommandController is an optional extension interface that RexController
+// implementations can satisfy to launch arbitrary harness-specific interactive
+// takeover commands (from adapter.InteractiveCommand) instead of hardcoding agy.
+type RexStepInCommandController interface {
+	StepInCommand(ctx context.Context, harnessName, conversationID, worktreePath string, command []string) (StepInOutcome, error)
+}
+
 // AttentionEvent describes a boundary notification candidate routed through
 // AttentionRouter (L0 silent persistence, L1 desktop stream, L2 away-from-desk push).
 type AttentionEvent struct {
