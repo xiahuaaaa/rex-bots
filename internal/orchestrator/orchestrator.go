@@ -63,6 +63,7 @@ type Config struct {
 	Store                      *store.Store
 	Worktrees                  *worktree.Manager
 	Harness                    harness.HarnessAdapter
+	HarnessRegistry            *harness.Registry
 	Hub                        *ipc.EventHub
 	Rex                        RexController
 	AttentionSink              AttentionSink
@@ -126,6 +127,7 @@ type Orchestrator struct {
 	store             *store.Store
 	worktrees         *worktree.Manager
 	harness           harness.HarnessAdapter
+	harnessRegistry   *harness.Registry
 	hub               *ipc.EventHub
 	rex               RexController
 	attention         *AttentionRouter
@@ -295,6 +297,7 @@ func New(cfg Config) (*Orchestrator, error) {
 		store:               cfg.Store,
 		worktrees:           cfg.Worktrees,
 		harness:             cfg.Harness,
+		harnessRegistry:     cfg.HarnessRegistry,
 		hub:                 cfg.Hub,
 		rex:                 cfg.Rex,
 		chiefDeliverer:             cfg.ChiefDeliverer,

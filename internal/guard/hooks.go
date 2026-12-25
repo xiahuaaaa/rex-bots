@@ -36,8 +36,8 @@ func runHook(r io.Reader, w io.Writer, chiefHome string, eval func(PreToolUseInp
 		return err
 	}
 
-	var input PreToolUseInput
-	if err := json.Unmarshal(raw, &input); err != nil {
+	input, isClaudeFormat, err := decodeHookInput(raw)
+	if err != nil {
 		_ = writeHookOutput(w, HookOutput{
 			Decision: DecisionForceAsk,
 			Reason:   "invalid PreToolUse JSON payload",
@@ -64,7 +64,113 @@ func runHook(r io.Reader, w io.Writer, chiefHome string, eval func(PreToolUseInp
 		}
 	}
 
+	if isClaudeFormat {
+		return writeClaudeHookOutput(w, verdict)
+	}
 	return writeHookOutput(w, verdict.ToHookOutput())
+}
+
+// claudeHookInput matches Claude Code's snake_case PreToolUse / SessionStart stdin JSON.
+type claudeHookInput struct {
+	SessionID     string          `json:"session_id,omitempty"`
+	Transcript    string          `json:"transcript_path,omitempty"`
+	CWD           string          `json:"cwd,omitempty"`
+	HookEventName string          `json:"hook_event_name,omitempty"`
+	ToolName      string          `json:"tool_name,omitempty"`
+	ToolInput     json.RawMessage `json:"tool_input,omitempty"`
+	ToolUseID     string          `json:"tool_use_id,omitempty"`
+}
+
+type claudeHookSpecificOutput struct {
+	HookEventName            string `json:"hookEventName"`
+	PermissionDecision       string `json:"permissionDecision"`
+	PermissionDecisionReason string `json:"permissionDecisionReason,omitempty"`
+}
+
+type claudeHookOutput struct {
+	HookSpecificOutput claudeHookSpecificOutput `json:"hookSpecificOutput"`
+}
+
+func decodeHookInput(raw []byte) (PreToolUseInput, bool, error) {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return PreToolUseInput{}, false, err
+	}
+	_, hasClaudeTool := rawMap["tool_name"]
+	_, hasClaudeEvent := rawMap["hook_event_name"]
+	_, hasAgyTool := rawMap["toolCall"]
+	_, hasAgyEvent := rawMap["hookEventName"]
+
+	if (hasClaudeTool || hasClaudeEvent) && !hasAgyTool && !hasAgyEvent {
+		var cin claudeHookInput
+		if err := json.Unmarshal(raw, &cin); err != nil {
+			return PreToolUseInput{}, true, err
+		}
+		return PreToolUseInput{
+			ConversationID: cin.SessionID,
+			TranscriptPath: cin.Transcript,
+			HookEventName:  cin.HookEventName,
+			CWD:            cin.CWD,
+			ToolCall: PreToolUseCall{
+				ID:   cin.ToolUseID,
+				Name: normalizeClaudeToolName(cin.ToolName),
+				Args: cin.ToolInput,
+			},
+		}, true, nil
+	}
+
+	var input PreToolUseInput
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return PreToolUseInput{}, false, err
+	}
+	return input, false, nil
+}
+
+func normalizeClaudeToolName(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash":
+		return "run_command"
+	case "write":
+		return "write_file"
+	case "edit", "multiedit", "notebookedit":
+		return "edit_file"
+	case "read":
+		return "read_file"
+	case "glob":
+		return "find_by_name"
+	case "grep":
+		return "grep_search"
+	case "ls":
+		return "list_dir"
+	default:
+		return strings.TrimSpace(name)
+	}
+}
+
+func writeClaudeHookOutput(w io.Writer, verdict Verdict) error {
+	permDecision := "ask"
+	switch verdict.Decision {
+	case DecisionAllow:
+		permDecision = "allow"
+	case DecisionDeny:
+		permDecision = "deny"
+	case DecisionAsk, DecisionForceAsk, "":
+		permDecision = "ask"
+	}
+	out := claudeHookOutput{
+		HookSpecificOutput: claudeHookSpecificOutput{
+			HookEventName:            "PreToolUse",
+			PermissionDecision:       permDecision,
+			PermissionDecisionReason: verdict.Reason,
+		},
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	_, err = w.Write(data)
+	return err
 }
 
 func resolveSessionStartChiefHome(explicitChiefHome string, input PreToolUseInput) string {
@@ -207,6 +313,35 @@ type hookMatcherGroup struct {
 type namedHookSpec struct {
 	SessionStart []hookHandlerEntry `json:"SessionStart,omitempty"`
 	PreToolUse   []hookMatcherGroup `json:"PreToolUse"`
+}
+
+// RenderClaudeSettingsJSON renders a workspace-local .claude/settings.json
+// that registers a PreToolUse hook calling scriptCommand (default ./.claude/rexbots-guard.sh).
+func RenderClaudeSettingsJSON(scriptCommand string) ([]byte, error) {
+	if strings.TrimSpace(scriptCommand) == "" {
+		scriptCommand = "./.claude/rexbots-guard.sh"
+	}
+	cfg := map[string]any{
+		"hooks": map[string]any{
+			"PreToolUse": []hookMatcherGroup{
+				{
+					Matcher: "*",
+					Hooks: []hookHandlerEntry{
+						{
+							Type:    "command",
+							Command: scriptCommand,
+							Timeout: 15,
+						},
+					},
+				},
+			},
+		},
+	}
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
 }
 
 // RenderWorkerHooksJSON renders a workspace-local .agents/hooks.json that runs

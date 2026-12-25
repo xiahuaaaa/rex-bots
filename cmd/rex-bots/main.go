@@ -44,6 +44,8 @@ type app struct {
 	signalPIDFn      signalPIDFunc
 	workspaceFn      ensureWorkspaceFunc
 	focusBlockFn     focusBlockFunc
+	doctorLookPathFn func(string) (string, error)
+	doctorVersionFn  func(context.Context, string) string
 }
 
 func newDefaultApp() *app {
@@ -152,6 +154,8 @@ dispatch:
 		err = a.cmdDown(rest)
 	case "status":
 		err = a.cmdStatus(rest)
+	case "doctor":
+		err = a.cmdDoctor(rest)
 	default:
 		fmt.Fprintf(a.stderr, "rex-bots: unknown command %q\n\n", sub)
 		a.printUsage(a.stderr)
@@ -178,6 +182,7 @@ Commands:
   up (start)  Initialize home, auto-start background daemon, and set up bots Rex workspace
   down (stop) Gracefully stop the background rex-bots daemon
   status      Inspect daemon status, active workers, Needs You count, and bots session
+  doctor      Probe installed agent CLIs (agy, claude, codex, gemini, opencode) and tools (rex, leaf, git)
   init        Initialize REX_BOTS_HOME, state.sqlite, chief-home (zero global config pollution)
   rex         Install, uninstall, or inspect the Rex Lua plugin (install|uninstall|status)
   daemon      Run rex-bots headless daemon in foreground (store, worktree, agy acp, rexbridge, ipc)

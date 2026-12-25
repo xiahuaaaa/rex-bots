@@ -36,6 +36,11 @@ type WorkspaceConfig struct {
 	DefaultMode string `json:"default_mode"` // "auto" | "direct" | "worktree"
 }
 
+// HarnessConfig controls default agent CLI harness selection.
+type HarnessConfig struct {
+	Default string `json:"default,omitempty"` // "" (auto-detect, preferring agy) | agy | claude | codex | gemini | opencode
+}
+
 // ReviewerConfig controls automatic independent code review after worker completion.
 type ReviewerConfig struct {
 	Enabled      bool   `json:"enabled"`
@@ -68,6 +73,7 @@ type RuntimeConfig struct {
 	StitchLoop StitchLoopConfig `json:"stitch_loop"`
 	Quota      QuotaConfig      `json:"quota"`
 	Workspace  WorkspaceConfig  `json:"workspace"`
+	Harness    HarnessConfig    `json:"harness,omitempty"`
 }
 
 // DefaultRuntimeConfig returns safe, privacy-clean defaults.
@@ -150,6 +156,7 @@ func (c *RuntimeConfig) Normalize() {
 	} else {
 		c.Workspace.DefaultMode = strings.ToLower(strings.TrimSpace(c.Workspace.DefaultMode))
 	}
+	c.Harness.Default = strings.ToLower(strings.TrimSpace(c.Harness.Default))
 }
 
 // Validate checks invariants on a normalized RuntimeConfig.

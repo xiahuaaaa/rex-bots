@@ -20,9 +20,35 @@ import (
 
 // --- DispatchService (chief-ctl 4-8) & Step-in / Hand-back / Leaf (§3.4) ---
 
-func (o *Orchestrator) DispatchStart(ctx context.Context, p ipc.DispatchStartParams) (*store.Dispatch, error) {
+func (o *Orchestrator) resolveHarness(name string) (harness.HarnessAdapter, error) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if o.harnessRegistry != nil {
+		if key != "" {
+			if a, ok := o.harnessRegistry.Get(key); ok {
+				return a, nil
+			}
+			if o.harness != nil && strings.EqualFold(o.harness.Name(), key) {
+				return o.harness, nil
+			}
+			return nil, fmt.Errorf("%w: unknown harness %q (registered: %s)", store.ErrInvalidInput, name, strings.Join(o.harnessRegistry.List(), ", "))
+		}
+		if a, err := o.harnessRegistry.Default(); err == nil && a != nil {
+			return a, nil
+		}
+	}
 	if o.harness == nil {
 		return nil, fmt.Errorf("%w: harness adapter not configured", store.ErrInvalidInput)
+	}
+	if key != "" && !strings.EqualFold(o.harness.Name(), key) {
+		return nil, fmt.Errorf("%w: unknown harness %q", store.ErrInvalidInput, name)
+	}
+	return o.harness, nil
+}
+
+func (o *Orchestrator) DispatchStart(ctx context.Context, p ipc.DispatchStartParams) (*store.Dispatch, error) {
+	adapter, err := o.resolveHarness(p.Harness)
+	if err != nil {
+		return nil, err
 	}
 	item, err := o.store.GetItem(ctx, p.ItemID)
 	if err != nil {
@@ -83,6 +109,7 @@ func (o *Orchestrator) DispatchStart(ctx context.Context, p ipc.DispatchStartPar
 		ItemID:          item.ID,
 		SpaceID:         sp.ID,
 		Role:            role,
+		Harness:         adapter.Name(),
 		Model:           model,
 		ThoughtLevel:    thought,
 		Mode:            mode,
@@ -125,8 +152,8 @@ func (o *Orchestrator) DispatchStart(ctx context.Context, p ipc.DispatchStartPar
 }
 
 func (o *Orchestrator) DispatchReview(ctx context.Context, p ipc.DispatchReviewParams) (*ipc.DispatchReviewResult, error) {
-	if o.harness == nil {
-		return nil, fmt.Errorf("%w: harness adapter not configured", store.ErrInvalidInput)
+	if _, err := o.resolveHarness(p.Harness); err != nil {
+		return nil, err
 	}
 	model := strings.TrimSpace(p.Model)
 	if model == "" {
@@ -236,8 +263,8 @@ func (o *Orchestrator) DispatchClaimVerdict(ctx context.Context, p ipc.DispatchC
 }
 
 func (o *Orchestrator) DispatchRework(ctx context.Context, p ipc.DispatchReworkParams) (*store.Dispatch, error) {
-	if o.harness == nil {
-		return nil, fmt.Errorf("%w: harness adapter not configured", store.ErrInvalidInput)
+	if _, err := o.resolveHarness(""); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(p.DispatchID) == "" || strings.TrimSpace(p.Feedback) == "" {
 		return nil, fmt.Errorf("%w: dispatch_id and feedback are required", store.ErrInvalidInput)
@@ -400,11 +427,12 @@ func (o *Orchestrator) DispatchStepIn(ctx context.Context, p ipc.DispatchStepInP
 		o.mu.Unlock()
 	}()
 
-	// Step 1: Close ACP session before handing off to interactive agy.
+	// Step 1: Close active session before handing off to interactive CLI.
 	var (
 		updated *store.Dispatch
 		blockID string
 		cwd     string
+		stepCmd []string
 	)
 	runStepIn := func(runCtx context.Context) error {
 		o.closeActiveDispatch(runCtx, disp.ID)
@@ -424,15 +452,30 @@ func (o *Orchestrator) DispatchStepIn(ctx context.Context, p ipc.DispatchStepInP
 		if rErr != nil {
 			return rErr
 		}
-		o.progress.RecordState(updated.ID, "handed_to_human", "in_progress", "human stepped in via interactive agy")
+		harnessName := strings.TrimSpace(updated.Harness)
+		if harnessName == "" {
+			harnessName = "agy"
+		}
+		o.progress.RecordState(updated.ID, "handed_to_human", "in_progress", "human stepped in via interactive "+harnessName)
 
-		// Step 3: Ask RexController to open `agy --conversation <id>` in bots session.
+		// Step 3: Ask RexController to open the harness's InteractiveCommand in bots session.
 		cwd = updated.WorktreePath
 		if cwd == "" {
 			cwd = updated.RepoPath
 		}
+		if adapter, aErr := o.resolveHarness(harnessName); aErr == nil {
+			stepCmd = harness.InteractiveCommandOf(adapter, updated.ConversationID, cwd)
+		}
 		if o.rex != nil {
-			outcome, rexErr := o.rex.StepInAgy(runCtx, updated.ConversationID, cwd)
+			var (
+				outcome StepInOutcome
+				rexErr  error
+			)
+			if cmdRex, ok := o.rex.(RexStepInCommandController); ok && len(stepCmd) > 0 {
+				outcome, rexErr = cmdRex.StepInCommand(runCtx, harnessName, updated.ConversationID, cwd, stepCmd)
+			} else {
+				outcome, rexErr = o.rex.StepInAgy(runCtx, updated.ConversationID, cwd)
+			}
 			if rexErr != nil {
 				return fmt.Errorf("orchestrator: rex step-in failed: %w", rexErr)
 			}
@@ -459,8 +502,10 @@ func (o *Orchestrator) DispatchStepIn(ctx context.Context, p ipc.DispatchStepInP
 
 	return &ipc.DispatchStepInResult{
 		DispatchID:     updated.ID,
+		Harness:        updated.Harness,
 		ConversationID: updated.ConversationID,
 		WorktreePath:   cwd,
+		Command:        stepCmd,
 		RexBlockID:     blockID,
 		State:          updated.State,
 	}, nil
@@ -676,6 +721,16 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 		return
 	}
 
+	adapter, err := o.resolveHarness(disp.Harness)
+	if err != nil {
+		o.handleWorkerFailure(disp, fmt.Errorf("resolve harness: %w", err))
+		return
+	}
+	_, hasExplicitCaps := adapter.(harness.CapableAdapter)
+	adapterCaps := harness.CapabilitiesOf(adapter)
+	injectHooks := !hasExplicitCaps || adapterCaps.SupportsPreToolHooks
+	supportsThought := !hasExplicitCaps || adapterCaps.SupportsThoughtLevel
+
 	// Prepare working directory according to role and adaptive workspace policy (auto|direct|worktree).
 	cwd := disp.WorktreePath
 	if disp.Role == store.DispatchRoleWorker && cwd == "" {
@@ -714,12 +769,15 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 				o.handleWorkerFailure(disp, pErr)
 				return
 			}
-			hookScript := guard.RenderWorkerGuardScript(guard.WorkerHookScriptConfig{
-				BinaryPath:   o.guardBinaryPath,
-				WorktreeRoot: targetWT,
-				RexBotsHome:  o.paths.Home,
-				ReadOnly:     false,
-			})
+			var hookScript string
+			if injectHooks {
+				hookScript = guard.RenderWorkerGuardScript(guard.WorkerHookScriptConfig{
+					BinaryPath:   o.guardBinaryPath,
+					WorktreeRoot: targetWT,
+					RexBotsHome:  o.paths.Home,
+					ReadOnly:     false,
+				})
+			}
 			wt, wErr := o.worktrees.Create(runCtx, worktree.CreateSpec{
 				RepoPath:          disp.RepoPath,
 				RepoSlug:          repoSlug,
@@ -728,7 +786,8 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 				BaseRef:           disp.BaseRef,
 				WorktreePath:      targetWT,
 				SharedIgnoredDirs: o.sharedIgnoredDirs,
-				InjectGuard:       true,
+				Harness:           adapter.Name(),
+				InjectGuard:       injectHooks,
 				HookScript:        hookScript,
 			})
 			if wErr != nil {
@@ -762,10 +821,14 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 		return
 	}
 
+	thoughtLevel := string(disp.ThoughtLevel)
+	if !supportsThought {
+		thoughtLevel = ""
+	}
 	spec := harness.SessionSpec{
 		CWD:             cwd,
 		Model:           disp.Model,
-		ThoughtLevel:    string(disp.ThoughtLevel),
+		ThoughtLevel:    thoughtLevel,
 		Mode:            string(disp.Mode),
 		Sandbox:         true, // Hard sandbox enforced for all worker/readonly/reviewer dispatches
 		SystemAppend:    sysAppend,
@@ -809,7 +872,7 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 		}
 	}
 
-	handle, err := o.harness.StartSession(runCtx, spec, onPerm, onUpdate)
+	handle, err := adapter.StartSession(runCtx, spec, onPerm, onUpdate)
 	if err != nil {
 		if o.wasHandedToHuman(disp.ID) {
 			return
@@ -841,6 +904,21 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 	}
 
 	turnRes, promptErr := handle.Prompt(runCtx, promptText)
+
+	// Persist conversation_id discovered during the first Prompt turn (for stream-json CLIs).
+	postSID := strings.TrimSpace(turnRes.SessionID)
+	if postSID == "" {
+		postSID = strings.TrimSpace(handle.SessionID())
+	}
+	if postSID != "" && postSID != disp.ConversationID {
+		if updated, uErr := o.store.UpdateDispatchSession(context.Background(), store.UpdateDispatchSessionParams{
+			DispatchID:     disp.ID,
+			ConversationID: &postSID,
+		}); uErr == nil {
+			disp = updated
+			o.publishEvent(ipc.EventDispatchUpdated, disp)
+		}
+	}
 
 	// Record token metrics even if the turn ended with partial usage.
 	if turnRes.Usage.InputTokens > 0 || turnRes.Usage.OutputTokens > 0 || turnRes.Usage.ThoughtTokens > 0 || turnRes.Usage.CachedReadTokens > 0 {

@@ -704,6 +704,7 @@ func (a *app) cmdChiefCtlDispatch(args []string) error {
 		itemID := fs.String("item", "", "Item ID")
 		repo := fs.String("repo", "", "Local git repository path")
 		role := fs.String("role", string(store.DispatchRoleWorker), "Role: worker|readonly")
+		harnessName := fs.String("harness", "", "Agent CLI harness: agy|claude|codex|gemini|opencode")
 		model := fs.String("model", "", "Base model ID (without thought suffix)")
 		thought := fs.String("thought", "", "Thought level: low|medium|high|xhigh")
 		mode := fs.String("mode", "", "Session mode: auto|accept-edits|default|plan")
@@ -758,6 +759,7 @@ func (a *app) cmdChiefCtlDispatch(args []string) error {
 			ItemID:          strings.TrimSpace(*itemID),
 			RepoPath:        strings.TrimSpace(*repo),
 			Role:            store.DispatchRole(strings.TrimSpace(*role)),
+			Harness:         strings.TrimSpace(*harnessName),
 			Model:           strings.TrimSpace(*model),
 			ThoughtLevel:    store.ThoughtLevel(strings.TrimSpace(*thought)),
 			Mode:            store.DispatchMode(strings.TrimSpace(*mode)),

@@ -18,6 +18,10 @@ import (
 	"rex-bots/internal/guard"
 	"rex-bots/internal/harness"
 	"rex-bots/internal/harness/agyacp"
+	"rex-bots/internal/harness/claude"
+	"rex-bots/internal/harness/codex"
+	"rex-bots/internal/harness/gemini"
+	"rex-bots/internal/harness/opencode"
 	"rex-bots/internal/imessage"
 	"rex-bots/internal/ipc"
 	"rex-bots/internal/orchestrator"
@@ -110,9 +114,20 @@ func (a *app) runDaemon(ctx context.Context, opts daemonOptions) error {
 	defer func() { _ = st.Close() }()
 
 	wtMgr := worktree.NewManager(paths.Worktrees)
+	reg := buildDefaultHarnessRegistry(nil)
+	if rtCfg.Harness.Default != "" {
+		_ = reg.SetDefault(rtCfg.Harness.Default)
+	}
 	adapter := opts.Harness
-	if adapter == nil {
-		adapter = agyacp.NewAdapter(agyacp.AdapterConfig{})
+	if adapter != nil {
+		_ = reg.Register(adapter)
+		_ = reg.SetDefault(adapter.Name())
+	} else {
+		if defAdapter, defErr := reg.Default(); defErr == nil {
+			adapter = defAdapter
+		} else {
+			adapter = agyacp.NewAdapter(agyacp.AdapterConfig{})
+		}
 	}
 
 	var observer *rexbridge.Observer
@@ -190,6 +205,7 @@ func (a *app) runDaemon(ctx context.Context, opts daemonOptions) error {
 		Store:                st,
 		Worktrees:            wtMgr,
 		Harness:              adapter,
+		HarnessRegistry:      reg,
 		Hub:                  hub,
 		Rex:                  rexCtrl,
 		ChiefDeliverer:       rexCtrl,
@@ -710,6 +726,32 @@ func (c *rexBridgeController) StepInAgy(ctx context.Context, conversationID, wor
 		WindowID:  res.WindowID,
 		BlockID:   res.BlockID,
 	}, nil
+}
+
+func (c *rexBridgeController) StepInCommand(ctx context.Context, harnessName, conversationID, worktreePath string, command []string) (orchestrator.StepInOutcome, error) {
+	res, err := c.bridge.StepInCommand(ctx, harnessName, conversationID, worktreePath, command)
+	if err != nil {
+		return orchestrator.StepInOutcome{}, err
+	}
+	return orchestrator.StepInOutcome{
+		SessionID: res.SessionID,
+		WindowID:  res.WindowID,
+		BlockID:   res.BlockID,
+	}, nil
+}
+
+func buildDefaultHarnessRegistry(lookPath harness.LookPathFunc) *harness.Registry {
+	var opts []harness.RegistryOption
+	if lookPath != nil {
+		opts = append(opts, harness.WithLookPath(lookPath))
+	}
+	reg := harness.NewRegistry(opts...)
+	_ = reg.Register(agyacp.NewAdapter(agyacp.AdapterConfig{}))
+	_ = reg.Register(claude.NewAdapter(claude.AdapterConfig{}))
+	_ = reg.Register(codex.NewAdapter(codex.AdapterConfig{}))
+	_ = reg.Register(gemini.NewAdapter(gemini.AdapterConfig{}))
+	_ = reg.Register(opencode.NewAdapter(opencode.AdapterConfig{}))
+	return reg
 }
 
 func (c *rexBridgeController) OpenLeafReview(ctx context.Context, worktreePath, baseRef string) (orchestrator.LeafOutcome, error) {

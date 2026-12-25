@@ -71,9 +71,42 @@ func NewAdapter(cfg AdapterConfig) *AgyAcpAdapter {
 	return &AgyAcpAdapter{cfg: cfg}
 }
 
+var _ harness.CapableAdapter = (*AgyAcpAdapter)(nil)
+
 // Name returns the harness identifier.
 func (a *AgyAcpAdapter) Name() string {
 	return "agy"
+}
+
+// Capabilities reports the runtime capabilities of the agy ACP adapter.
+func (a *AgyAcpAdapter) Capabilities() harness.HarnessCaps {
+	bin := strings.TrimSpace(a.cfg.Binary)
+	if bin == "" {
+		bin = defaultBinary
+	}
+	return harness.HarnessCaps{
+		SupportsACP:             true,
+		SupportsHostPermissions: true,
+		SupportsPreToolHooks:    true,
+		SupportsResume:          true,
+		SupportsSandbox:         true,
+		SupportsThoughtLevel:    true,
+		SupportsModelSelect:     true,
+		BinaryName:              bin,
+	}
+}
+
+// InteractiveCommand returns the CLI command for human Step-in takeover of an agy session.
+func (a *AgyAcpAdapter) InteractiveCommand(sessionID, _ string) []string {
+	bin := strings.TrimSpace(a.cfg.Binary)
+	if bin == "" {
+		bin = defaultBinary
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return []string{bin}
+	}
+	return []string{bin, "--conversation", sid}
 }
 
 // NormalizeModelAndThoughtLevel separates an optional thought-level suffix
