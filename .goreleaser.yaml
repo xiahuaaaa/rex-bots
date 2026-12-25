@@ -1,0 +1,78 @@
+version: 2
+
+project_name: rex-bots
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: rex-bots
+    main: ./cmd/rex-bots
+    binary: rex-bots
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+      - -mod=readonly
+    ldflags:
+      - -s -w
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - README.zh-CN.md
+      - LICENSE
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "Merge pull request"
+      - "Merge branch"
+
+brews:
+  - name: rex-bots
+    ids:
+      - default
+    repository:
+      owner: xiahuaaaa
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    commit_author:
+      name: github-actions[bot]
+      email: 41898282+github-actions[bot]@users.noreply.github.com
+    commit_msg_template: "Brew formula update for {{ .ProjectName }} version {{ .Tag }}"
+    homepage: https://github.com/xiahuaaaa/rex-bots
+    description: "Low-attention-tax parallel coding agent orchestrator and L2 Bubble Tea board for Rex"
+    license: MIT
+    install: |
+      bin.install "rex-bots"
+    test: |
+      assert_match "rex-bots", shell_output("#{bin}/rex-bots --version")
+
+release:
+  github:
+    owner: xiahuaaaa
+    name: rex-bots
+  draft: false
+  prerelease: auto
