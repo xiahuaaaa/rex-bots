@@ -94,6 +94,18 @@ func sanitizeSingleLineTerminalText(s string) string {
 	return strings.Join(strings.Fields(clean), " ")
 }
 
+// sanitizeInlineInputChunk sanitizes untrusted/pasted text for single-line
+// input fields by stripping escape sequences, C0/DEL controls, and unsafe
+// bidi/zero-width runes, converting newlines/tabs to spaces WITHOUT trimming
+// leading or trailing spaces on chunk boundaries.
+func sanitizeInlineInputChunk(s string) string {
+	clean := sanitizeTerminalText(s)
+	if clean == "" {
+		return ""
+	}
+	return strings.ReplaceAll(clean, "\n", " ")
+}
+
 // skipUntrustedESCSequence skips a 7-bit ESC sequence starting at s[i] == 0x1b.
 // Both complete and unterminated sequences are consumed safely.
 func skipUntrustedESCSequence(s string, i int) int {
@@ -144,10 +156,16 @@ func skipCSIBody(s string, j int) int {
 	n := len(s)
 	for j < n {
 		b := s[j]
-		j++
 		if b >= 0x40 && b <= 0x7e {
-			return j
+			return j + 1
 		}
+		if b >= 0x20 && b <= 0x3f {
+			j++
+			continue
+		}
+		// Stop early on newline or any non-CSI byte so an unterminated CSI
+		// cannot swallow the start of the next line or subsequent valid text.
+		return j
 	}
 	return n
 }

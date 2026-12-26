@@ -2,9 +2,37 @@ package tui
 
 import (
 	"strings"
+	"unicode/utf8"
 )
 
 const maxShellHighlightBytes = 1024
+
+// isShellCommandTool reports whether a permission tool name executes a shell
+// command line and should receive shell lexical highlighting.
+func isShellCommandTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "run_command", "bash", "shell":
+		return true
+	default:
+		return false
+	}
+}
+
+// truncateUTF8Bytes returns a prefix of s of at most maxBytes bytes, backing up
+// to a valid UTF-8 rune start boundary so multi-byte runes are never split.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
 
 // highlightShellPreview renders a permission command preview (e.g. "run_command: npm ci && go test ./...")
 // with zero-dependency 24-bit TrueColor shell lexical highlighting.
@@ -15,9 +43,7 @@ func highlightShellPreview(raw string, maxCols int, th Theme) string {
 	if clean == "" {
 		return ""
 	}
-	if len(clean) > maxShellHighlightBytes {
-		clean = clean[:maxShellHighlightBytes]
-	}
+	clean = truncateUTF8Bytes(clean, maxShellHighlightBytes)
 	if maxCols > 0 {
 		clean = truncateWidth(clean, maxCols)
 	}
@@ -40,16 +66,14 @@ func highlightShellPreview(raw string, maxCols int, th Theme) string {
 }
 
 // highlightShellCommand lexes a bounded shell command string and highlights:
-// - executable command tokens at start and after ';', '|', '&&', '||' (skipping leading VAR=val)
-// - shell operators & redirections ('|', '||', '&&', ';', '>', '>>', '<', '2>&1', '&>')
-// - single/double-quoted strings
+// - executable command tokens at start and after ';', '|', '&', '&&', '||' (skipping leading VAR=val)
+// - shell operators & redirections ('|', '||', '&', '&&', ';', '>', '>>', '<', '2>&1', '&>')
+// - single/double-quoted strings (including embedded quotes inside word tokens)
 func highlightShellCommand(cmd string, th Theme) string {
 	if cmd == "" {
 		return ""
 	}
-	if len(cmd) > maxShellHighlightBytes {
-		cmd = cmd[:maxShellHighlightBytes]
-	}
+	cmd = truncateUTF8Bytes(cmd, maxShellHighlightBytes)
 	var out strings.Builder
 	out.Grow(len(cmd) * 2)
 	expectCmd := true
@@ -64,23 +88,24 @@ func highlightShellCommand(cmd string, th Theme) string {
 			out.WriteString(cmd[start:i])
 			continue
 		}
-		// Control operators: &&, ||, ;, |
+		// Multi-char control operators: &&, ||
 		if (c == '&' && i+1 < n && cmd[i+1] == '&') || (c == '|' && i+1 < n && cmd[i+1] == '|') {
 			out.WriteString(th.HandedTag.Render(cmd[i : i+2]))
 			i += 2
 			expectCmd = true
 			continue
 		}
-		if c == ';' || c == '|' {
-			out.WriteString(th.HandedTag.Render(cmd[i : i+1]))
-			i++
-			expectCmd = true
-			continue
-		}
-		// Redirections: 2>&1, 1>&2, &>, >>, >, <, 2>, 2>>
+		// Redirections: 2>&1, 1>&2, &>>, &>, >>, >, <, 2>, 2>> (check before standalone '&')
 		if redirLen := matchShellRedir(cmd, i); redirLen > 0 {
 			out.WriteString(th.HandedTag.Render(cmd[i : i+redirLen]))
 			i += redirLen
+			continue
+		}
+		// Single-char control operators: ;, |, &
+		if c == ';' || c == '|' || c == '&' {
+			out.WriteString(th.HandedTag.Render(cmd[i : i+1]))
+			i++
+			expectCmd = true
 			continue
 		}
 		// Quoted string token.
@@ -108,11 +133,33 @@ func highlightShellCommand(cmd string, th Theme) string {
 			}
 			continue
 		}
-		// Regular word token (stop before whitespace, operators, or redirections).
+		// Regular word token (track embedded single/double quotes so delimiters
+		// inside quotes like FOO="a;b", -m"fix; test", or --filter="a|b" stay intact).
 		start := i
-		for i < n && !isShellDelim(cmd, i) {
-			if cmd[i] == '\\' && i+1 < n {
+		var quote byte
+		for i < n {
+			ch := cmd[i]
+			if quote != 0 {
+				if quote == '"' && ch == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if ch == quote {
+					quote = 0
+				}
+				i++
+				continue
+			}
+			if isShellDelim(cmd, i) {
+				break
+			}
+			if ch == '\\' && i+1 < n {
 				i += 2
+				continue
+			}
+			if ch == '\'' || ch == '"' {
+				quote = ch
+				i++
 				continue
 			}
 			i++
@@ -147,8 +194,7 @@ func matchShellRedir(s string, i int) int {
 
 func isShellDelim(s string, i int) bool {
 	c := s[i]
-	return c == ' ' || c == '\t' || c == ';' || c == '|' || c == '>' || c == '<' ||
-		(c == '&' && i+1 < len(s) && (s[i+1] == '&' || s[i+1] == '>'))
+	return c == ' ' || c == '\t' || c == ';' || c == '|' || c == '>' || c == '<' || c == '&'
 }
 
 func isShellEnvAssign(tok string) bool {

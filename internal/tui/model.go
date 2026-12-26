@@ -1108,7 +1108,7 @@ func (m Model) triggerDecide(action string, rememberSimilar bool) (tea.Model, te
 		broad := isBroadPermissionRule(sig)
 		if !scopeVisible || scopeTruncated || broad {
 			rowKey := rowEntityKey(row)
-			if m.confirmSimilarKey != rowKey {
+			if m.confirmSimilarKey != rowKey || !scopeVisible {
 				reason := "broad rule scope"
 				if !scopeVisible {
 					reason = "scope line clipped off-screen"
@@ -1117,11 +1117,11 @@ func (m Model) triggerDecide(action string, rememberSimilar bool) (tea.Model, te
 				}
 				m.confirmSimilarKey = rowKey
 				m.confirmSimilarReason = reason
+				m.statusBanner = fmt.Sprintf("Confirm [A] again to allow & remember (%s): %s · Esc to cancel", reason, sanitizeSingleLineTerminalText(sig.Label))
+				m.bannerIsErr = false
 				if !scopeVisible {
 					m.ensureSelectedRowVisible()
 				}
-				m.statusBanner = fmt.Sprintf("Confirm [A] again to allow & remember (%s): %s · Esc to cancel", reason, sanitizeSingleLineTerminalText(sig.Label))
-				m.bannerIsErr = false
 				return m, nil
 			}
 		}
@@ -1242,7 +1242,7 @@ func (m Model) handleDenyModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
-		clean := sanitizeSingleLineTerminalText(string(msg.Runes))
+		clean := sanitizeInlineInputChunk(string(msg.Runes))
 		if clean != "" {
 			cur := []rune(m.denyModalInput)
 			add := []rune(clean)
