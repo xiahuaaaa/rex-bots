@@ -666,6 +666,10 @@ def match_sensitive_path(raw, rp):
             low = seg.lower()
             if low == ".ssh":
                 return "**/.ssh/**"
+            if low == ".aws":
+                return "**/.aws/**"
+            if low == ".gnupg":
+                return "**/.gnupg/**"
             if low == ".kube":
                 return "**/.kube/**"
         base = parts[-1].lower()
@@ -677,6 +681,10 @@ def match_sensitive_path(raw, rp):
             return "**/id_rsa"
         if base == "id_ed25519":
             return "**/id_ed25519"
+        if base == "id_dsa":
+            return "**/id_dsa"
+        if base == "id_ecdsa":
+            return "**/id_ecdsa"
         if base.startswith(".env.") and len(base) > 5 and base not in safe_env_examples:
             return "**/.env.*"
         for ext in (".key", ".pem", ".p12", ".pfx"):
@@ -1433,6 +1441,10 @@ def match_sensitive_path(raw, rp):
             low = seg.lower()
             if low == ".ssh":
                 return "**/.ssh/**"
+            if low == ".aws":
+                return "**/.aws/**"
+            if low == ".gnupg":
+                return "**/.gnupg/**"
             if low == ".kube":
                 return "**/.kube/**"
         base = parts[-1].lower()
@@ -1444,6 +1456,10 @@ def match_sensitive_path(raw, rp):
             return "**/id_rsa"
         if base == "id_ed25519":
             return "**/id_ed25519"
+        if base == "id_dsa":
+            return "**/id_dsa"
+        if base == "id_ecdsa":
+            return "**/id_ecdsa"
         if base.startswith(".env.") and len(base) > 5 and base not in safe_env_examples:
             return "**/.env.*"
         for ext in (".key", ".pem", ".p12", ".pfx"):

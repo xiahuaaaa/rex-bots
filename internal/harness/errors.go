@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 )
 
@@ -103,9 +104,24 @@ func ErrorKindOf(err error) HarnessErrorKind {
 	return Unknown
 }
 
+// codedError is an optional interface implemented by transport/RPC errors
+// (such as JSON-RPC errors) that expose a numeric status/error code.
+type codedError interface {
+	ErrorCode() int
+}
+
+var (
+	// Contextual HTTP/status/error code patterns (never match bare digits like
+	// "500ms", "port 50051", "pid=14290", or "4032 bytes").
+	reStatusRateLimit = regexp.MustCompile(`(?i)\b(?:http(?:/[0-9.]+)?|status(?:[_\s-]?code)?|err(?:or)?|code)\s*[:=\s]\s*429\b`)
+	reStatusAuth      = regexp.MustCompile(`(?i)\b(?:http(?:/[0-9.]+)?|status(?:[_\s-]?code)?|err(?:or)?|code)\s*[:=\s]\s*(?:401|403)\b`)
+	reStatusUpstream  = regexp.MustCompile(`(?i)\b(?:http(?:/[0-9.]+)?|status(?:[_\s-]?code)?|err(?:or)?|code)\s*[:=\s]\s*(?:500|502|503|504)\b`)
+)
+
 // ClassifyError wraps err into a structured *HarnessError using sentinel error
-// inspection and diagnostic stderr/error text classification. If err already
-// wraps a *HarnessError, that *HarnessError is returned directly.
+// inspection, structured error codes, and contextual error/stderr text
+// classification. If err already wraps a *HarnessError, that *HarnessError is
+// returned directly.
 func ClassifyError(err error, stderr string) *HarnessError {
 	if err == nil {
 		return nil
@@ -132,11 +148,46 @@ func ClassifyError(err error, stderr string) *HarnessError {
 		}
 	}
 
-	combined := strings.ToLower(err.Error() + " " + stderr)
+	// 1. Prefer structured RPC/HTTP error codes exposed by the error value.
+	var ce codedError
+	if errors.As(err, &ce) && ce != nil {
+		switch ce.ErrorCode() {
+		case 429:
+			return NewHarnessError(RateLimited, "rate limited by upstream provider", err)
+		case 401, 403:
+			return NewHarnessError(AuthError, "authentication or authorization failed", err)
+		case 500, 502, 503, 504:
+			return NewHarnessError(UpstreamError, "upstream service error", err)
+		}
+	}
 
+	// 2. Classify err.Error() directly before consulting historical stderr.
+	errLower := strings.ToLower(err.Error())
+	if he := classifyContextualText(errLower, err); he != nil {
+		return he
+	}
+
+	// 3. Do not let stale historical stderr mask io.EOF or subprocess exit errors.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isProcessExitText(errLower, true) {
+		return NewHarnessError(ProcessExit, "subprocess exited unexpectedly", err)
+	}
+
+	// 4. Fallback to contextual classification against stderr (never bare digits).
+	if stderrLower := strings.ToLower(strings.TrimSpace(stderr)); stderrLower != "" {
+		if he := classifyContextualText(stderrLower, err); he != nil {
+			return he
+		}
+		if isProcessExitText(stderrLower, false) {
+			return NewHarnessError(ProcessExit, "subprocess exited unexpectedly", err)
+		}
+	}
+
+	return NewHarnessError(Unknown, "harness error", err)
+}
+
+func classifyContextualText(lower string, err error) *HarnessError {
 	switch {
-	case containsAny(combined,
-		"429",
+	case reStatusRateLimit.MatchString(lower) || containsAny(lower,
 		"rate limit",
 		"rate_limit",
 		"ratelimit",
@@ -148,11 +199,10 @@ func ClassifyError(err error, stderr string) *HarnessError {
 	):
 		return NewHarnessError(RateLimited, "rate limited by upstream provider", err)
 
-	case containsAny(combined,
-		"401",
-		"403",
+	case reStatusAuth.MatchString(lower) || containsAny(lower,
 		"unauthorized",
 		"unauthenticated",
+		"403 forbidden",
 		"invalid api key",
 		"invalid_api_key",
 		"authentication failed",
@@ -163,11 +213,7 @@ func ClassifyError(err error, stderr string) *HarnessError {
 	):
 		return NewHarnessError(AuthError, "authentication or authorization failed", err)
 
-	case containsAny(combined,
-		"500",
-		"502",
-		"503",
-		"504",
+	case reStatusUpstream.MatchString(lower) || containsAny(lower,
 		"bad gateway",
 		"service unavailable",
 		"internal server error",
@@ -178,19 +224,25 @@ func ClassifyError(err error, stderr string) *HarnessError {
 	):
 		return NewHarnessError(UpstreamError, "upstream service error", err)
 
-	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || containsAny(combined,
+	default:
+		return nil
+	}
+}
+
+func isProcessExitText(lower string, includeEOF bool) bool {
+	if containsAny(lower,
 		"broken pipe",
 		"signal: killed",
 		"signal: terminated",
 		"exit status",
 		"process already finished",
-		"eof",
-	):
-		return NewHarnessError(ProcessExit, "subprocess exited unexpectedly", err)
-
-	default:
-		return NewHarnessError(Unknown, "harness error", err)
+	) {
+		return true
 	}
+	if includeEOF && strings.Contains(lower, "eof") {
+		return true
+	}
+	return false
 }
 
 func containsAny(s string, needles ...string) bool {

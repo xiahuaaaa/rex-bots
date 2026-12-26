@@ -767,3 +767,140 @@ func TestAgyAcpAdapter_BoundedCloseWithGrandchildHoldingStdout(t *testing.T) {
 	_ = syscall.Kill(gcPID, syscall.SIGKILL)
 	t.Fatalf("grandchild pid %d survived Close() process-group cleanup", gcPID)
 }
+
+func TestAgyAcpAdapter_TurnEpochFenceTurnTextTOCTOURace(t *testing.T) {
+	// Exercise the exact concurrent transition where handleNotification races
+	// with fenceTurnEpoch() -> endTurnEpoch() -> beginTurnEpoch() across rapid
+	// turn transitions, verifying zero data races and that turnTextBuf updates
+	// are strictly serialized with epoch state under s.turnMu.
+	sess := &agySession{
+		sessionID: "test-session",
+	}
+	sess.updates = newUpdateQueue(nil, sess.isTurnEpochActive)
+	defer sess.updates.Close()
+
+	makeChunkParams := func(text string) json.RawMessage {
+		b, err := json.Marshal(map[string]any{
+			"sessionId": sess.sessionID,
+			"update": map[string]any{
+				"sessionUpdate": "agent_message_chunk",
+				"content":       map[string]any{"type": "text", "text": text},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal params: %v", err)
+		}
+		return b
+	}
+
+	staleParams := makeChunkParams("STALE-CHUNK")
+	freshParams := makeChunkParams("FRESH-CHUNK")
+
+	// Phase 1: deterministic fence check — after fenceTurnEpoch(), handleNotification
+	// must NOT write into turnTextBuf even before a new turn begins.
+	ep1 := sess.beginTurnEpoch(nil)
+	sess.handleNotification("session/update", staleParams)
+	sess.fenceTurnEpoch()
+	sess.handleNotification("session/update", staleParams)
+	sess.endTurnEpoch(ep1)
+
+	ep2 := sess.beginTurnEpoch(nil)
+	sess.handleNotification("session/update", freshParams)
+	sess.endTurnEpoch(ep2)
+
+	sess.turnMu.Lock()
+	got := sess.turnTextBuf.String()
+	sess.turnMu.Unlock()
+	if got != "FRESH-CHUNK" {
+		t.Fatalf("turn 2 turnTextBuf = %q, want %q", got, "FRESH-CHUNK")
+	}
+
+	// Phase 2: high-concurrency -race hammer across handleNotification,
+	// fenceTurnEpoch, beginTurnEpoch, endTurnEpoch, and turnTextBuf reads.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			payload := makeChunkParams(fmt.Sprintf("chunk-%d|", id))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					sess.handleNotification("session/update", payload)
+				}
+			}
+		}(g)
+	}
+
+	for i := 0; i < 200; i++ {
+		ep := sess.beginTurnEpoch(nil)
+		if i%2 == 0 {
+			sess.fenceTurnEpoch()
+		}
+		sess.endTurnEpoch(ep)
+		sess.turnMu.Lock()
+		_ = sess.turnTextBuf.String()
+		sess.turnMu.Unlock()
+	}
+
+	close(stop)
+	wg.Wait()
+}
+
+func TestAgyAcpAdapter_CloseClosesRPCWhenSessionIDEmpty(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	// Create a dummy rpcConn where readLoop blocks on pr until closed.
+	rpc := newRPCConn(pr, io.Discard, nil, nil)
+	sCtx, sCancel := context.WithCancel(context.Background())
+
+	// Register a pending RPC call waiter to verify Close() fails it even when sessionID == "".
+	callErrCh := make(chan error, 1)
+	go func() {
+		callErrCh <- rpc.Call(context.Background(), "initialize", map[string]any{}, nil)
+	}()
+
+	// Wait briefly so the pending request is registered in rpc.pending.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		rpc.mu.Lock()
+		n := len(rpc.pending)
+		rpc.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	waitDone := make(chan struct{})
+	close(waitDone)
+	sess := &agySession{
+		adapter:       NewAdapter(AdapterConfig{ReadDrainTimeout: 50 * time.Millisecond}),
+		stdout:        pr,
+		rpc:           rpc,
+		sessionCtx:    sCtx,
+		sessionCancel: sCancel,
+		sessionID:     "", // Simulates handshake failure before session/new completed.
+		waitDone:      waitDone,
+	}
+
+	if err := sess.Close(context.Background()); err != nil {
+		t.Fatalf("Close with empty sessionID returned error: %v", err)
+	}
+
+	select {
+	case err := <-callErrCh:
+		if !errors.Is(err, harness.ErrSessionClosed) {
+			t.Fatalf("pending RPC call error = %v, want %v", err, harness.ErrSessionClosed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("pending RPC call was not unblocked by Close() when sessionID was empty")
+	}
+}
+

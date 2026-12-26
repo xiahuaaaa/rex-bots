@@ -297,15 +297,14 @@ type agySession struct {
 	sessionID string
 	agentCaps json.RawMessage
 
-	promptMu    sync.Mutex
-	prompting   bool
-	turnTextMu  sync.Mutex
-	turnTextBuf strings.Builder
+	promptMu  sync.Mutex
+	prompting bool
 
-	// Turn-epoch fence and watchdog state (all guarded by turnMu).
+	// Turn-epoch fence, turn text buffer, and watchdog state (all guarded by turnMu).
 	turnMu           sync.Mutex
 	turnEpoch        uint64
 	turnActive       bool
+	turnTextBuf      strings.Builder
 	activeToolCalls  map[string]struct{}
 	pendingPermCount int
 	turnWatchdog     *streamWatchdog
@@ -516,18 +515,14 @@ func (s *agySession) Prompt(ctx context.Context, text string) (harness.TurnResul
 		s.promptMu.Unlock()
 	}()
 
-	s.turnTextMu.Lock()
-	s.turnTextBuf.Reset()
-	s.turnTextMu.Unlock()
-
 	res, err := s.promptOnce(ctx, text)
 	if err != nil {
 		return harness.TurnResult{}, err
 	}
 
-	s.turnTextMu.Lock()
+	s.turnMu.Lock()
 	combinedText := s.turnTextBuf.String()
-	s.turnTextMu.Unlock()
+	s.turnMu.Unlock()
 	totalUsage := res.Usage
 
 	// Auto-continue at most once within the same turn if the model hit max_tokens.
@@ -538,18 +533,14 @@ func (s *agySession) Prompt(ctx context.Context, text string) (harness.TurnResul
 		}
 		continuations++
 
-		s.turnTextMu.Lock()
-		s.turnTextBuf.Reset()
-		s.turnTextMu.Unlock()
-
 		contRes, contErr := s.promptOnce(ctx, maxTokensContinuePrompt)
 		if contErr != nil {
 			return harness.TurnResult{}, contErr
 		}
 
-		s.turnTextMu.Lock()
+		s.turnMu.Lock()
 		contText := s.turnTextBuf.String()
-		s.turnTextMu.Unlock()
+		s.turnMu.Unlock()
 
 		combinedText += contText
 		totalUsage = addUsage(totalUsage, contRes.Usage)
@@ -570,6 +561,7 @@ func (s *agySession) beginTurnEpoch(wd *streamWatchdog) uint64 {
 	defer s.turnMu.Unlock()
 	s.turnEpoch++
 	s.turnActive = true
+	s.turnTextBuf.Reset()
 	s.activeToolCalls = make(map[string]struct{})
 	s.turnWatchdog = wd
 	return s.turnEpoch
@@ -775,19 +767,22 @@ func (s *agySession) Close(ctx context.Context) error {
 		}
 
 		// Step 2: Ask agy acp to explicitly release the session (safe for Step-in).
-		if s.sessionID != "" && s.rpc != nil {
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			cctx, cancel := context.WithTimeout(ctx, s.adapter.cfg.CloseTimeout)
-			if err := s.rpc.Call(cctx, "session/close", sessionIDParams{SessionID: s.sessionID}, nil); err != nil {
-				// Do not fail cleanup if subprocess already exited.
-				if !errors.Is(err, io.EOF) {
-					closeErr = fmt.Errorf("agyacp: session/close: %w", err)
+		if s.rpc != nil {
+			if s.sessionID != "" {
+				if ctx == nil {
+					ctx = context.Background()
 				}
+				cctx, cancel := context.WithTimeout(ctx, s.adapter.cfg.CloseTimeout)
+				if err := s.rpc.Call(cctx, "session/close", sessionIDParams{SessionID: s.sessionID}, nil); err != nil {
+					// Do not fail cleanup if subprocess already exited.
+					if !errors.Is(err, io.EOF) {
+						closeErr = fmt.Errorf("agyacp: session/close: %w", err)
+					}
+				}
+				cancel()
 			}
-			cancel()
-			// Stop accepting new RPC requests and fail any remaining waiters.
+			// Stop accepting new RPC requests and fail any remaining waiters even
+			// when sessionID is empty (e.g. handshake failure cleanup).
 			s.rpc.close(harness.ErrSessionClosed)
 		}
 
@@ -1011,16 +1006,13 @@ func (s *agySession) handleNotification(method string, params json.RawMessage) {
 			}
 		}
 	}
+	if ev.Type == "agent_message_chunk" && ev.Text != "" {
+		s.turnTextBuf.WriteString(ev.Text)
+	}
 	s.turnMu.Unlock()
 
 	if wd != nil {
 		wd.RecordEvent()
-	}
-
-	if ev.Type == "agent_message_chunk" && ev.Text != "" {
-		s.turnTextMu.Lock()
-		s.turnTextBuf.WriteString(ev.Text)
-		s.turnTextMu.Unlock()
 	}
 	s.updates.Push(ev, epoch)
 }

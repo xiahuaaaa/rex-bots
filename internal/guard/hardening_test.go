@@ -281,8 +281,13 @@ func TestHardening_BlockingDevicesAndNonRegularFiles(t *testing.T) {
 			t.Fatalf("Go run_command FIFO: got %q, want deny", vFifoCmd.Decision)
 		}
 
-		// Unix domain socket (keep path short for sun_path limit).
-		sockPath := filepath.Join(worktree, "s.sock")
+		// Unix domain socket (use short /tmp dir to stay under macOS 104-byte sun_path limit).
+		sockDir, err := os.MkdirTemp("/tmp", "rbsock-")
+		if err != nil {
+			t.Fatalf("MkdirTemp for socket: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "s.sock")
 		ln, err := net.Listen("unix", sockPath)
 		if err != nil {
 			t.Fatalf("net.Listen unix: %v", err)
@@ -350,6 +355,8 @@ func TestHardening_ArbitraryDepthSensitiveFiles(t *testing.T) {
 	}{
 		// Sensitive paths at arbitrary repo/subdirectory depths -> force_ask & hard-blocked from rules.
 		{"infra/prod/.ssh/config", DecisionForceAsk, true},
+		{"infra/prod/.aws/credentials", DecisionForceAsk, true},
+		{"keys/.gnupg/secring.gpg", DecisionForceAsk, true},
 		{"deploy/k8s/.kube/config", DecisionForceAsk, true},
 		{"services/api/.env", DecisionForceAsk, true},
 		{"services/api/.env.local", DecisionForceAsk, true},
@@ -361,6 +368,8 @@ func TestHardening_ArbitraryDepthSensitiveFiles(t *testing.T) {
 		{"packages/web/.npmrc", DecisionForceAsk, true},
 		{"secrets/id_rsa", DecisionForceAsk, true},
 		{"secrets/deep/id_ed25519", DecisionForceAsk, true},
+		{"secrets/id_dsa", DecisionForceAsk, true},
+		{"secrets/deep/id_ecdsa", DecisionForceAsk, true},
 
 		// Safe non-secret template files and normal source files -> allow.
 		{"services/api/.env.example", DecisionAllow, false},

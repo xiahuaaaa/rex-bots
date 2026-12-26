@@ -2356,11 +2356,10 @@ func evaluateDeviceOrNonRegularPath(target, home, cwd string) (Verdict, bool) {
 
 // matchSensitiveArbitraryDepthPath protects sensitive directories and secret
 // file patterns at ANY repo or subdirectory depth:
-//   - **/.ssh/**
-//   - **/.kube/**
+//   - **/.ssh/**, **/.aws/**, **/.gnupg/**, **/.kube/**
 //   - **/.env and **/.env.* (exempting safe templates: .env.example, .env.sample, .env.template, .env.dist, .env.defaults)
 //   - **/*.key, **/*.pem, **/*.p12, **/*.pfx
-//   - **/.npmrc, **/id_rsa, **/id_ed25519
+//   - **/.npmrc, **/id_rsa, **/id_ed25519, **/id_dsa, **/id_ecdsa
 func matchSensitiveArbitraryDepthPath(raw, resolved string) (bool, string) {
 	check := func(p string) (bool, string) {
 		p = strings.TrimSpace(p)
@@ -2374,10 +2373,14 @@ func matchSensitiveArbitraryDepthPath(raw, resolved string) (bool, string) {
 		parts := strings.Split(slash, "/")
 		for _, seg := range parts {
 			low := strings.ToLower(seg)
-			if low == ".ssh" {
+			switch low {
+			case ".ssh":
 				return true, "**/.ssh/**"
-			}
-			if low == ".kube" {
+			case ".aws":
+				return true, "**/.aws/**"
+			case ".gnupg":
+				return true, "**/.gnupg/**"
+			case ".kube":
 				return true, "**/.kube/**"
 			}
 		}
@@ -2391,6 +2394,10 @@ func matchSensitiveArbitraryDepthPath(raw, resolved string) (bool, string) {
 			return true, "**/id_rsa"
 		case "id_ed25519":
 			return true, "**/id_ed25519"
+		case "id_dsa":
+			return true, "**/id_dsa"
+		case "id_ecdsa":
+			return true, "**/id_ecdsa"
 		}
 		if strings.HasPrefix(base, ".env.") && len(base) > len(".env.") {
 			if _, safe := safeEnvExampleNames[base]; !safe {

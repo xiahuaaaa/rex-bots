@@ -21,6 +21,13 @@ type RPCError struct {
 	Data    json.RawMessage `json:"data,omitempty"`
 }
 
+func (e *RPCError) ErrorCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.Code
+}
+
 func (e *RPCError) Error() string {
 	if e == nil {
 		return ""
