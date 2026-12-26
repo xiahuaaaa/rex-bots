@@ -205,6 +205,11 @@ var incrementalColumns = []columnMigration{
 	{table: "channel_outbox", column: "dispatch_id", definition: "TEXT NOT NULL DEFAULT ''"},
 	{table: "channel_outbox", column: "dismissed_at", definition: "TEXT"},
 	{table: "channel_outbox", column: "dismissed_by", definition: "TEXT NOT NULL DEFAULT ''"},
+	// Control-plane hardening (v5): bounded review retries, declarative DoneChecks, cron active_hours/timezone
+	{table: "dispatches", column: "review_retry_count", definition: "INTEGER NOT NULL DEFAULT 0"},
+	{table: "dispatches", column: "done_checks_json", definition: "TEXT NOT NULL DEFAULT ''"},
+	{table: "cron_jobs", column: "active_hours", definition: "TEXT NOT NULL DEFAULT ''"},
+	{table: "cron_jobs", column: "timezone", definition: "TEXT NOT NULL DEFAULT ''"},
 }
 
 var postColumnIndexesDDL = `
@@ -251,7 +256,7 @@ func applyMigrations(ctx context.Context, db *sql.DB) error {
 	}
 
 	nowStr := formatTime(nowUTC())
-	for _, ver := range []int{2, 3, 4} {
+	for _, ver := range []int{2, 3, 4, 5} {
 		if _, err := db.ExecContext(ctx, `
 			INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)`, ver, nowStr); err != nil {
 			return fmt.Errorf("store: record schema migration v%d: %w", ver, err)

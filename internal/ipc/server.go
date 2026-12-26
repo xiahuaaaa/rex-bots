@@ -22,6 +22,7 @@ import (
 // over a local Unix domain socket with restrictive 0600 permissions.
 type Server struct {
 	sockPath string
+	pidPath  string
 	service  Service
 	hub      *EventHub
 
@@ -115,6 +116,24 @@ func (s *Server) SocketPath() string {
 	return s.sockPath
 }
 
+// SetPIDPath configures an optional daemon.pid lease path consulted by
+// cleanStaleSocket before reclaiming an unresponsive socket file.
+func (s *Server) SetPIDPath(pidPath string) {
+	s.mu.Lock()
+	s.pidPath = strings.TrimSpace(pidPath)
+	s.mu.Unlock()
+}
+
+// CleanStaleSocket checks and removes a stale socket file using the configured
+// PID lease path. Callers may invoke this before writing their own PID lease
+// and calling Start so daemon.pid is guaranteed to exist before listen().
+func (s *Server) CleanStaleSocket() error {
+	s.mu.Lock()
+	pidPath := s.pidPath
+	s.mu.Unlock()
+	return cleanStaleSocketWithPID(s.sockPath, pidPath)
+}
+
 // Start creates the Unix domain socket (0600 permissions inside a 0700 parent
 // directory), safely removes stale sockets while refusing to clobber a live
 // listener, and begins accepting client connections in the background.
@@ -131,7 +150,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if err := config.EnsureDir(filepath.Dir(s.sockPath), config.DirPerm); err != nil {
 		return fmt.Errorf("ipc: prepare socket dir: %w", err)
 	}
-	if err := cleanStaleSocket(s.sockPath); err != nil {
+	if err := cleanStaleSocketWithPID(s.sockPath, s.pidPath); err != nil {
 		return err
 	}
 
@@ -210,6 +229,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func cleanStaleSocket(sockPath string) error {
+	return cleanStaleSocketWithPID(sockPath, "")
+}
+
+// CleanStaleSocketWithPID probes sockPath for a live listener and, if
+// unresponsive, consults pidPath's PID+start-time lease before removing the
+// stale socket file. A lease owned by the current process (os.Getpid()) is
+// permitted to reclaim its own stale socket.
+func CleanStaleSocketWithPID(sockPath, pidPath string) error {
+	return cleanStaleSocketWithPID(sockPath, pidPath)
+}
+
+func cleanStaleSocketWithPID(sockPath, pidPath string) error {
 	info, err := os.Lstat(sockPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -226,6 +257,30 @@ func cleanStaleSocket(sockPath string) error {
 		_ = probe.Close()
 		return fmt.Errorf("%w: %s", ErrSocketInUse, sockPath)
 	}
+
+	// Consult the PID+lstart owner lease before reclaiming the socket so a live
+	// or indeterminate daemon process is never clobbered blindly.
+	leasePath := strings.TrimSpace(pidPath)
+	if leasePath == "" {
+		siblingPID := filepath.Join(filepath.Dir(sockPath), "daemon.pid")
+		if _, sErr := os.Stat(siblingPID); sErr == nil {
+			leasePath = siblingPID
+		}
+	}
+	if leasePath != "" {
+		state, lease, inspectErr := config.InspectPIDLease(leasePath)
+		switch state {
+		case config.LeaseStateActive:
+			if lease.PID != os.Getpid() {
+				return fmt.Errorf("%w: %s (owner pid=%d still active)", ErrSocketInUse, sockPath, lease.PID)
+			}
+		case config.LeaseStateIndeterminate:
+			return fmt.Errorf("ipc: refusing to delete socket %s: pid lease %s is indeterminate: %v", sockPath, leasePath, inspectErr)
+		case config.LeaseStateDead:
+			// Safe to reclaim stale socket.
+		}
+	}
+
 	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("ipc: remove stale socket %s: %w", sockPath, err)
 	}

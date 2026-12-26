@@ -249,6 +249,38 @@ func (pt *progressTracker) Snapshot(dispatchID string, limit int) ([]ipc.Dispatc
 	return out, l.stepCount
 }
 
+// PruneStale removes in-memory progress logs older than maxAge unless their
+// dispatch ID is present in protectedDispatchIDs.
+func (pt *progressTracker) PruneStale(protectedDispatchIDs map[string]struct{}, maxAge time.Duration, now time.Time) int {
+	if pt == nil || maxAge <= 0 {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cutoff := now.Add(-maxAge)
+
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+
+	pruned := 0
+	kept := pt.order[:0]
+	for _, id := range pt.order {
+		l, ok := pt.logs[id]
+		if !ok {
+			continue
+		}
+		if _, protected := protectedDispatchIDs[id]; !protected && l.lastTouched.Before(cutoff) {
+			delete(pt.logs, id)
+			pruned++
+			continue
+		}
+		kept = append(kept, id)
+	}
+	pt.order = kept
+	return pruned
+}
+
 // DispatchProgress implements ipc.DashboardService.DispatchProgress.
 func (o *Orchestrator) DispatchProgress(ctx context.Context, p ipc.DispatchProgressParams) (*ipc.DispatchProgressResult, error) {
 	dispatchID := strings.TrimSpace(p.DispatchID)

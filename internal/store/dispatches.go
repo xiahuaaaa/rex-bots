@@ -75,16 +75,27 @@ const (
 	DispatchStateDone          DispatchState = "done"
 	DispatchStateFailed        DispatchState = "failed"
 	DispatchStateCanceled      DispatchState = "canceled"
+	DispatchStateStopped       DispatchState = "stopped"
 )
 
 func (st DispatchState) Valid() bool {
 	switch st {
 	case DispatchStateQueued, DispatchStateRunning, DispatchStateBlockedPerm,
-		DispatchStateHandedToHuman, DispatchStateDone, DispatchStateFailed, DispatchStateCanceled:
+		DispatchStateHandedToHuman, DispatchStateDone, DispatchStateFailed,
+		DispatchStateCanceled, DispatchStateStopped:
 		return true
 	default:
 		return false
 	}
+}
+
+// DoneCheck defines a deterministic, 0-token local verification check attached
+// to a dispatch or item spec (file_exists | contains | not_contains | heading).
+type DoneCheck struct {
+	Kind    string `json:"kind"`
+	Path    string `json:"path"`
+	Pattern string `json:"pattern,omitempty"`
+	Label   string `json:"label,omitempty"`
 }
 
 // DispatchVerdict records the independent reviewer's verdict.
@@ -141,12 +152,14 @@ type Dispatch struct {
 	FinalReportPath  string
 	Verdict          DispatchVerdict
 	TriageAttempts   int
+	ReviewRetryCount int
 	AutoReview       bool
 	DiffStat         string
 	ChangedFiles     int
 	WorkspaceMode    string
 	VerbatimRequest  string
 	MachineCheckJSON string
+	DoneChecks       []DoneCheck
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 }
@@ -173,6 +186,7 @@ type CreateDispatchParams struct {
 	VerbatimRequest string
 	Goal            string
 	DoneWhen        string
+	DoneChecks      []DoneCheck
 }
 
 // CreateReviewDispatchParams atomically creates an independent review dispatch
@@ -302,6 +316,14 @@ func (s *Store) CreateDispatch(ctx context.Context, p CreateDispatchParams) (*Di
 		return nil, fmt.Errorf("%w: invalid workspace_mode %q", ErrInvalidInput, p.WorkspaceMode)
 	}
 	verbatimReq := strings.TrimSpace(p.VerbatimRequest)
+	doneChecksJSON := ""
+	if len(p.DoneChecks) > 0 {
+		raw, mErr := json.Marshal(p.DoneChecks)
+		if mErr != nil {
+			return nil, fmt.Errorf("store: marshal done_checks: %w", mErr)
+		}
+		doneChecksJSON = string(raw)
+	}
 
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		curItem, err := getItemTx(ctx, tx, p.ItemID)
@@ -326,13 +348,13 @@ func (s *Store) CreateDispatch(ctx context.Context, p CreateDispatchParams) (*Di
 				id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 				mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 				state, rex_block_id, goal, done_when, final_summary, final_report_path,
-				verdict, triage_attempts, auto_review, diff_stat, changed_files,
-				workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, ?, '', 0, ?, ?, '', ?, ?)`,
+				verdict, triage_attempts, review_retry_count, auto_review, diff_stat, changed_files,
+				workspace_mode, verbatim_request, machine_check_json, done_checks_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, 0, ?, '', 0, ?, ?, '', ?, ?, ?)`,
 			id, p.ItemID, p.SpaceID, string(p.Role), reviewOfNull, harness, p.Model,
 			string(p.ThoughtLevel), string(p.Mode), convNull, p.RepoPath, p.WorktreePath,
 			p.BranchName, p.BaseRef, string(state), p.Goal, p.DoneWhen, boolToInt(autoReview),
-			wsMode, verbatimReq, nowStr, nowStr,
+			wsMode, verbatimReq, doneChecksJSON, nowStr, nowStr,
 		)
 		if execErr != nil {
 			if isUniqueConstraintErr(execErr) {
@@ -370,6 +392,7 @@ func (s *Store) CreateDispatch(ctx context.Context, p CreateDispatchParams) (*Di
 		VerbatimRequest: verbatimReq,
 		Goal:            p.Goal,
 		DoneWhen:        p.DoneWhen,
+		DoneChecks:      append([]DoneCheck(nil), p.DoneChecks...),
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}, nil
@@ -438,7 +461,7 @@ func (s *Store) CreateReviewDispatch(ctx context.Context, p CreateReviewDispatch
 		var activeReviewers int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM dispatches
-			WHERE item_id = ? AND role = ? AND state NOT IN ('done', 'failed', 'canceled')`,
+			WHERE item_id = ? AND role = ? AND state NOT IN ('done', 'failed', 'canceled', 'stopped')`,
 			curItem.ID, string(DispatchRoleReviewer),
 		).Scan(&activeReviewers); err != nil {
 			return fmt.Errorf("store: check active reviewers: %w", err)
@@ -460,19 +483,25 @@ func (s *Store) CreateReviewDispatch(ctx context.Context, p CreateReviewDispatch
 		if !ValidWorkspaceMode(wsMode) {
 			wsMode = WorkspaceModeAuto
 		}
+		origDoneChecksJSON := ""
+		if len(orig.DoneChecks) > 0 {
+			if raw, mErr := json.Marshal(orig.DoneChecks); mErr == nil {
+				origDoneChecksJSON = string(raw)
+			}
+		}
 		_, execErr := tx.ExecContext(ctx, `
 			INSERT INTO dispatches (
 				id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 				mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 				state, rex_block_id, goal, done_when, final_summary, final_report_path,
-				verdict, triage_attempts, workspace_mode, verbatim_request, machine_check_json,
-				created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, ?, ?, ?, ?, ?)`,
+				verdict, triage_attempts, review_retry_count, workspace_mode, verbatim_request,
+				machine_check_json, done_checks_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, '', ?, ?, '', '', NULL, 0, 0, ?, ?, ?, ?, ?, ?)`,
 			id, orig.ItemID, orig.SpaceID, string(DispatchRoleReviewer), orig.ID, orig.Harness,
 			p.Model, string(p.ThoughtLevel), string(mode),
 			orig.RepoPath, orig.WorktreePath, orig.BranchName, orig.BaseRef,
 			string(DispatchStateQueued), goal, doneWhen,
-			wsMode, orig.VerbatimRequest, orig.MachineCheckJSON, nowStr, nowStr,
+			wsMode, orig.VerbatimRequest, orig.MachineCheckJSON, origDoneChecksJSON, nowStr, nowStr,
 		)
 		if execErr != nil {
 			if isUniqueConstraintErr(execErr) {
@@ -570,7 +599,7 @@ func (s *Store) ClaimReviewVerdict(ctx context.Context, p ClaimReviewVerdictPara
 		if disp.Verdict != "" {
 			return fmt.Errorf("%w: review dispatch %s verdict already recorded (%s)", ErrAlreadyResolved, disp.ID, disp.Verdict)
 		}
-		if disp.State == DispatchStateFailed || disp.State == DispatchStateCanceled {
+		if disp.State == DispatchStateFailed || disp.State == DispatchStateCanceled || disp.State == DispatchStateStopped {
 			return fmt.Errorf("%w: cannot claim verdict for %q reviewer dispatch %s", ErrInvalidTransition, disp.State, disp.ID)
 		}
 
@@ -589,7 +618,7 @@ func (s *Store) ClaimReviewVerdict(ctx context.Context, p ClaimReviewVerdictPara
 		res, err := tx.ExecContext(ctx, `
 			UPDATE dispatches
 			SET state = ?, verdict = ?, final_summary = ?, final_report_path = ?, updated_at = ?
-			WHERE id = ? AND verdict IS NULL AND state NOT IN ('failed', 'canceled')`,
+			WHERE id = ? AND verdict IS NULL AND state NOT IN ('failed', 'canceled', 'stopped')`,
 			string(DispatchStateDone), string(p.Verdict), truncatedSummary, p.FinalReportPath, nowStr, disp.ID,
 		)
 		if err != nil {
@@ -604,7 +633,7 @@ func (s *Store) ClaimReviewVerdict(ctx context.Context, p ClaimReviewVerdictPara
 		var otherActiveReviewers int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM dispatches
-			WHERE item_id = ? AND id != ? AND role = ? AND state NOT IN ('done', 'failed', 'canceled')`,
+			WHERE item_id = ? AND id != ? AND role = ? AND state NOT IN ('done', 'failed', 'canceled', 'stopped')`,
 			curItem.ID, disp.ID, string(DispatchRoleReviewer),
 		).Scan(&otherActiveReviewers); err != nil {
 			return fmt.Errorf("store: check remaining active reviewers: %w", err)
@@ -675,8 +704,8 @@ func (s *Store) GetDispatch(ctx context.Context, id string) (*Dispatch, error) {
 		SELECT id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 		       mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 		       state, rex_block_id, goal, done_when, final_summary, final_report_path,
-		       verdict, triage_attempts, auto_review, diff_stat, changed_files,
-		       workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
+		       verdict, triage_attempts, review_retry_count, auto_review, diff_stat, changed_files,
+		       workspace_mode, verbatim_request, machine_check_json, done_checks_json, created_at, updated_at
 		FROM dispatches WHERE id = ?`, id)
 	d, err := scanDispatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -726,8 +755,8 @@ func (s *Store) ListDispatches(ctx context.Context, f ListDispatchesFilter) ([]D
 		SELECT id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 		       mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 		       state, rex_block_id, goal, done_when, final_summary, final_report_path,
-		       verdict, triage_attempts, auto_review, diff_stat, changed_files,
-		       workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
+		       verdict, triage_attempts, review_retry_count, auto_review, diff_stat, changed_files,
+		       workspace_mode, verbatim_request, machine_check_json, done_checks_json, created_at, updated_at
 		FROM dispatches`
 	if len(clauses) > 0 {
 		query += " WHERE " + strings.Join(clauses, " AND ")
@@ -874,16 +903,40 @@ func (s *Store) IncrementDispatchTriageAttempts(ctx context.Context, dispatchID 
 	return attempts, err
 }
 
-// CompleteDispatch marks a dispatch as done/failed/canceled and stores its
+// IncrementDispatchReviewRetryCount atomically increments review_retry_count
+// on a dispatch and returns the new value.
+func (s *Store) IncrementDispatchReviewRetryCount(ctx context.Context, dispatchID string) (int, error) {
+	nowStr := formatTime(nowUTC())
+	var retries int
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		res, execErr := tx.ExecContext(ctx, `
+			UPDATE dispatches
+			SET review_retry_count = review_retry_count + 1, updated_at = ?
+			WHERE id = ?`,
+			nowStr, dispatchID,
+		)
+		if execErr != nil {
+			return fmt.Errorf("store: increment review_retry_count: %w", execErr)
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return fmt.Errorf("%w: dispatch %s", ErrNotFound, dispatchID)
+		}
+		return tx.QueryRowContext(ctx, `SELECT review_retry_count FROM dispatches WHERE id = ?`, dispatchID).Scan(&retries)
+	})
+	return retries, err
+}
+
+// CompleteDispatch marks a dispatch as done/failed/canceled/stopped and stores its
 // final summary (automatically applying the >4k token head800+tail800 truncation).
 func (s *Store) CompleteDispatch(ctx context.Context, p CompleteDispatchParams) (*Dispatch, error) {
 	if strings.TrimSpace(p.DispatchID) == "" {
 		return nil, fmt.Errorf("%w: dispatch_id is required", ErrInvalidInput)
 	}
 	switch p.State {
-	case DispatchStateDone, DispatchStateFailed, DispatchStateCanceled:
+	case DispatchStateDone, DispatchStateFailed, DispatchStateCanceled, DispatchStateStopped:
 	default:
-		return nil, fmt.Errorf("%w: terminal dispatch state must be done, failed, or canceled, got %q", ErrInvalidInput, p.State)
+		return nil, fmt.Errorf("%w: terminal dispatch state must be done, failed, canceled, or stopped, got %q", ErrInvalidInput, p.State)
 	}
 
 	summary, _ := TruncateSummaryByTokens(p.FinalSummary, MaxDispatchSummaryTokens, DispatchSummaryHeadTokens, DispatchSummaryTailTokens)
@@ -1191,8 +1244,8 @@ func getDispatchTx(ctx context.Context, tx *sql.Tx, id string) (*Dispatch, error
 		SELECT id, item_id, space_id, role, review_of_id, harness, model, thought_level,
 		       mode, conversation_id, repo_path, worktree_path, branch_name, base_ref,
 		       state, rex_block_id, goal, done_when, final_summary, final_report_path,
-		       verdict, triage_attempts, auto_review, diff_stat, changed_files,
-		       workspace_mode, verbatim_request, machine_check_json, created_at, updated_at
+		       verdict, triage_attempts, review_retry_count, auto_review, diff_stat, changed_files,
+		       workspace_mode, verbatim_request, machine_check_json, done_checks_json, created_at, updated_at
 		FROM dispatches WHERE id = ?`, id)
 	d, err := scanDispatch(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1203,27 +1256,31 @@ func getDispatchTx(ctx context.Context, tx *sql.Tx, id string) (*Dispatch, error
 
 func scanDispatch(r rowScanner) (*Dispatch, error) {
 	var (
-		d            Dispatch
-		role         string
-		reviewOf     sql.NullString
-		thoughtLevel string
-		mode         string
-		convID       sql.NullString
-		state        string
-		verdict      sql.NullString
-		autoReview   int
-		createdStr   string
-		updatedStr   string
+		d              Dispatch
+		role           string
+		reviewOf       sql.NullString
+		thoughtLevel   string
+		mode           string
+		convID         sql.NullString
+		state          string
+		verdict        sql.NullString
+		autoReview     int
+		doneChecksJSON string
+		createdStr     string
+		updatedStr     string
 	)
 	if err := r.Scan(
 		&d.ID, &d.ItemID, &d.SpaceID, &role, &reviewOf, &d.Harness, &d.Model,
 		&thoughtLevel, &mode, &convID, &d.RepoPath, &d.WorktreePath,
 		&d.BranchName, &d.BaseRef, &state, &d.RexBlockID, &d.Goal, &d.DoneWhen,
-		&d.FinalSummary, &d.FinalReportPath, &verdict, &d.TriageAttempts,
+		&d.FinalSummary, &d.FinalReportPath, &verdict, &d.TriageAttempts, &d.ReviewRetryCount,
 		&autoReview, &d.DiffStat, &d.ChangedFiles,
-		&d.WorkspaceMode, &d.VerbatimRequest, &d.MachineCheckJSON, &createdStr, &updatedStr,
+		&d.WorkspaceMode, &d.VerbatimRequest, &d.MachineCheckJSON, &doneChecksJSON, &createdStr, &updatedStr,
 	); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(doneChecksJSON) != "" {
+		_ = json.Unmarshal([]byte(doneChecksJSON), &d.DoneChecks)
 	}
 	if d.WorkspaceMode == "" {
 		d.WorkspaceMode = WorkspaceModeAuto

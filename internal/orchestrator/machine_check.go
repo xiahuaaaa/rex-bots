@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,16 +12,401 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"rex-bots/internal/store"
 )
 
 const (
 	machineCheckMaxFindings      = 20
 	machineCheckMaxUntrackedSize = 256 * 1024
 
+	// DoneCheckMaxFileBytes is the 32 MiB per-file safety cap for declarative
+	// DoneCheck file reads. Files exceeding this cap downgrade to "unchecked".
+	DoneCheckMaxFileBytes int64 = 32 * 1024 * 1024
+
 	// trivialDocsMaxChangedLines defines the upper bound (insertions + deletions)
 	// for zero-risk pure documentation changes that may skip heavy auto-review.
 	trivialDocsMaxChangedLines = 40
+
+	// 3-tier review plan thresholds.
+	reviewLightMaxFiles            = 3
+	reviewLightMaxDiffBytes        = 1500
+	reviewLightMaxSubjectiveChecks = 2
+	reviewHeavyDiffBytes           = 200 * 1024
+	reviewHeavyComboFiles          = 20
+	reviewHeavyComboDiffBytes      = 100 * 1024
 )
+
+// DoneCheckStatus enumerates deterministic DoneCheck evaluation outcomes.
+const (
+	DoneCheckStatusPassed    = "passed"
+	DoneCheckStatusFailed    = "failed"
+	DoneCheckStatusUnchecked = "unchecked"
+)
+
+// DoneCheckResult records the outcome of one declarative 0-token DoneCheck.
+type DoneCheckResult struct {
+	Kind    string `json:"kind"`
+	Path    string `json:"path"`
+	Pattern string `json:"pattern,omitempty"`
+	Label   string `json:"label,omitempty"`
+	Status  string `json:"status"` // "passed" | "failed" | "unchecked"
+	Detail  string `json:"detail,omitempty"`
+}
+
+// ReviewTier classifies review depth based on real git diff size and remaining
+// subjective verification criteria.
+type ReviewTier string
+
+const (
+	ReviewTierLight    ReviewTier = "light"
+	ReviewTierStandard ReviewTier = "standard"
+	ReviewTierHeavy    ReviewTier = "heavy"
+)
+
+// ReviewPlan captures the size-driven 3-tier review classification and
+// tailored reviewer instructions.
+type ReviewPlan struct {
+	Tier             ReviewTier `json:"tier"`
+	ChangedFiles     int        `json:"changed_files"`
+	DiffBytes        int        `json:"diff_bytes"`
+	SubjectiveChecks int        `json:"subjective_checks"`
+	Instructions     string     `json:"instructions"`
+}
+
+// ClassifyReviewPlan classifies a change into light, standard, or heavy review
+// tiers based on real git diff size and remaining subjective checks.
+func ClassifyReviewPlan(changedFiles, diffBytes, subjectiveChecks int) ReviewPlan {
+	if changedFiles < 0 {
+		changedFiles = 0
+	}
+	if diffBytes < 0 {
+		diffBytes = 0
+	}
+	if subjectiveChecks < 0 {
+		subjectiveChecks = 0
+	}
+
+	plan := ReviewPlan{
+		ChangedFiles:     changedFiles,
+		DiffBytes:        diffBytes,
+		SubjectiveChecks: subjectiveChecks,
+	}
+
+	switch {
+	case diffBytes >= reviewHeavyDiffBytes || (changedFiles >= reviewHeavyComboFiles && diffBytes >= reviewHeavyComboDiffBytes):
+		plan.Tier = ReviewTierHeavy
+		plan.Instructions = fmt.Sprintf(
+			"HEAVY REVIEW PLAN (%d files, %d bytes): Do NOT attempt to ingest the entire diff linearly. Use risk-prioritized sampling: focus first on security boundaries, state/concurrency transitions, public API/schema contracts, and any failed or unchecked Done-When criteria.",
+			changedFiles, diffBytes,
+		)
+	case changedFiles <= reviewLightMaxFiles && diffBytes <= reviewLightMaxDiffBytes && subjectiveChecks <= reviewLightMaxSubjectiveChecks:
+		plan.Tier = ReviewTierLight
+		plan.Instructions = fmt.Sprintf(
+			"LIGHT REVIEW PLAN (%d files, %d bytes, %d subjective check(s)): Perform a fast, concise verification against Goal and remaining criteria without unnecessary ceremony.",
+			changedFiles, diffBytes, subjectiveChecks,
+		)
+	default:
+		plan.Tier = ReviewTierStandard
+		plan.Instructions = fmt.Sprintf(
+			"STANDARD REVIEW PLAN (%d files, %d bytes): Perform a thorough verification of changed files against Goal, Done-When criteria, and edge cases.",
+			changedFiles, diffBytes,
+		)
+	}
+	return plan
+}
+
+// CountSubjectiveChecks estimates remaining subjective Done-When checks after
+// subtracting machine-verified passed DoneChecks.
+func CountSubjectiveChecks(doneWhen string, results []DoneCheckResult) int {
+	rawLines := strings.Split(strings.ReplaceAll(doneWhen, "\r\n", "\n"), "\n")
+	total := 0
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-*•0123456789.) "))
+		if trimmed != "" {
+			total++
+		}
+	}
+	passed := 0
+	for _, r := range results {
+		if r.Status == DoneCheckStatusPassed {
+			passed++
+		}
+	}
+	rem := total - passed
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// EvaluateDoneChecks runs deterministic 0-token local checks (file_exists,
+// contains, not_contains, heading) against cwd with a 32 MiB per-file safety
+// cap. Unreadable, binary, path-escaping, or oversized files downgrade to
+// "unchecked" rather than false-failing.
+func EvaluateDoneChecks(cwd string, checks []store.DoneCheck) []DoneCheckResult {
+	if len(checks) == 0 {
+		return nil
+	}
+	cleanRoot := filepath.Clean(strings.TrimSpace(cwd))
+	results := make([]DoneCheckResult, 0, len(checks))
+
+	for _, chk := range checks {
+		kind := strings.ToLower(strings.TrimSpace(chk.Kind))
+		relPath := strings.TrimSpace(chk.Path)
+		res := DoneCheckResult{
+			Kind:    kind,
+			Path:    relPath,
+			Pattern: chk.Pattern,
+			Label:   chk.Label,
+		}
+		if cleanRoot == "" || relPath == "" {
+			res.Status = DoneCheckStatusUnchecked
+			res.Detail = "missing workspace root or target path"
+			results = append(results, res)
+			continue
+		}
+
+		absPath, safe := resolveSafeCheckPath(cleanRoot, relPath)
+		if !safe {
+			res.Status = DoneCheckStatusUnchecked
+			res.Detail = "path escapes workspace root"
+			results = append(results, res)
+			continue
+		}
+
+		switch kind {
+		case "file_exists":
+			_, err := os.Stat(absPath)
+			if err == nil {
+				res.Status = DoneCheckStatusPassed
+				res.Detail = "file exists"
+			} else if os.IsNotExist(err) {
+				res.Status = DoneCheckStatusFailed
+				res.Detail = "file does not exist"
+			} else {
+				res.Status = DoneCheckStatusUnchecked
+				res.Detail = "stat error: " + err.Error()
+			}
+
+		case "contains", "not_contains", "heading":
+			raw, status, detail := readFileBoundedForCheck(absPath, DoneCheckMaxFileBytes)
+			if status != "" {
+				res.Status = status
+				res.Detail = detail
+				results = append(results, res)
+				continue
+			}
+			content := string(raw)
+			switch kind {
+			case "contains":
+				if chk.Pattern == "" {
+					res.Status = DoneCheckStatusUnchecked
+					res.Detail = "empty contains pattern"
+				} else if strings.Contains(content, chk.Pattern) {
+					res.Status = DoneCheckStatusPassed
+					res.Detail = "pattern matched"
+				} else {
+					res.Status = DoneCheckStatusFailed
+					res.Detail = "pattern not found"
+				}
+			case "not_contains":
+				if chk.Pattern == "" {
+					res.Status = DoneCheckStatusUnchecked
+					res.Detail = "empty not_contains pattern"
+				} else if !strings.Contains(content, chk.Pattern) {
+					res.Status = DoneCheckStatusPassed
+					res.Detail = "forbidden pattern absent"
+				} else {
+					res.Status = DoneCheckStatusFailed
+					res.Detail = "forbidden pattern found"
+				}
+			case "heading":
+				if strings.TrimSpace(chk.Pattern) == "" {
+					res.Status = DoneCheckStatusUnchecked
+					res.Detail = "empty heading pattern"
+				} else if hasMarkdownHeading(content, chk.Pattern) {
+					res.Status = DoneCheckStatusPassed
+					res.Detail = "heading found"
+				} else {
+					res.Status = DoneCheckStatusFailed
+					res.Detail = "heading not found"
+				}
+			}
+
+		default:
+			res.Status = DoneCheckStatusUnchecked
+			res.Detail = fmt.Sprintf("unsupported check kind %q", chk.Kind)
+		}
+
+		results = append(results, res)
+	}
+	return results
+}
+
+func resolveSafeCheckPath(cleanRoot, relPath string) (string, bool) {
+	if filepath.IsAbs(relPath) {
+		return "", false
+	}
+	joined := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(relPath)))
+	if !isWithinRoot(cleanRoot, joined) {
+		return "", false
+	}
+
+	realRoot := cleanRoot
+	if evalRoot, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		realRoot = filepath.Clean(evalRoot)
+	}
+
+	if evalTarget, err := filepath.EvalSymlinks(joined); err == nil {
+		evalTarget = filepath.Clean(evalTarget)
+		if !isWithinRoot(realRoot, evalTarget) {
+			return "", false
+		}
+		return evalTarget, true
+	} else if !os.IsNotExist(err) {
+		return "", false
+	}
+
+	// Target does not exist (or is a dangling symlink). Reject dangling symlinks
+	// conservatively and verify the nearest existing ancestor stays within realRoot.
+	if lfi, lErr := os.Lstat(joined); lErr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	cur := filepath.Dir(joined)
+	for {
+		if evalAncestor, err := filepath.EvalSymlinks(cur); err == nil {
+			if !isWithinRoot(realRoot, filepath.Clean(evalAncestor)) {
+				return "", false
+			}
+			return joined, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || !isWithinRoot(cleanRoot, parent) {
+			return "", false
+		}
+		cur = parent
+	}
+}
+
+func isWithinRoot(root, candidate string) bool {
+	if candidate == root {
+		return true
+	}
+	prefix := root + string(filepath.Separator)
+	return strings.HasPrefix(candidate, prefix)
+}
+
+func readFileBoundedForCheck(absPath string, maxBytes int64) ([]byte, string, string) {
+	fi, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, DoneCheckStatusFailed, "file does not exist"
+		}
+		return nil, DoneCheckStatusUnchecked, "stat error: " + err.Error()
+	}
+	if fi.IsDir() {
+		return nil, DoneCheckStatusUnchecked, "target is a directory"
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, DoneCheckStatusUnchecked, "target is not a regular file"
+	}
+	if fi.Size() > maxBytes {
+		return nil, DoneCheckStatusUnchecked, fmt.Sprintf("file exceeds %d byte cap (%d bytes)", maxBytes, fi.Size())
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return nil, DoneCheckStatusUnchecked, "read error: " + err.Error()
+	}
+	defer func() { _ = f.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, DoneCheckStatusUnchecked, "read error: " + err.Error()
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, DoneCheckStatusUnchecked, fmt.Sprintf("file exceeds %d byte cap", maxBytes)
+	}
+	if !utf8.Valid(raw) || strings.ContainsRune(string(raw), '\x00') {
+		return nil, DoneCheckStatusUnchecked, "binary or non-UTF-8 file"
+	}
+	return raw, "", ""
+}
+
+func hasMarkdownHeading(content, target string) bool {
+	want := normalizeHeadingKey(target)
+	if want == "" {
+		return false
+	}
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	for _, line := range lines {
+		if fc, fl, ok := parseFenceLine(line); ok {
+			if !inFence {
+				inFence = true
+				fenceChar = fc
+				fenceLen = fl
+			} else if fc == fenceChar && fl >= fenceLen && strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), string(fc))) == "" {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
+			continue
+		}
+		if inFence {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		// ATX heading: 1..6 '#' followed by space.
+		hashes := 0
+		for hashes < len(trimmed) && trimmed[hashes] == '#' {
+			hashes++
+		}
+		if hashes < 1 || hashes > 6 || hashes >= len(trimmed) || trimmed[hashes] != ' ' {
+			continue
+		}
+		headingText := strings.TrimSpace(trimmed[hashes+1:])
+		if strings.EqualFold(headingText, want) || normalizeHeadingKey(headingText) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// FormatDoneChecksForReviewer renders declarative DoneCheck results for the
+// auto-reviewer prompt, explicitly marking passed checks as machine-verified
+// so the reviewer does not waste tokens re-verifying them.
+func FormatDoneChecksForReviewer(results []DoneCheckResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range results {
+		desc := r.Label
+		if strings.TrimSpace(desc) == "" {
+			if r.Pattern != "" {
+				desc = fmt.Sprintf("%s(%s, %q)", r.Kind, r.Path, r.Pattern)
+			} else {
+				desc = fmt.Sprintf("%s(%s)", r.Kind, r.Path)
+			}
+		}
+		switch r.Status {
+		case DoneCheckStatusPassed:
+			b.WriteString(fmt.Sprintf("- [PASSED - machine-verified, do not re-verify] %s\n", desc))
+		case DoneCheckStatusFailed:
+			b.WriteString(fmt.Sprintf("- [FAILED] %s (%s)\n", desc, r.Detail))
+		default:
+			b.WriteString(fmt.Sprintf("- [UNCHECKED - verify manually if relevant] %s (%s)\n", desc, r.Detail))
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
 
 // IsTrivialDocOnlyChange returns true iff:
 //  1. At least one file was changed (tracked or untracked) relative to baseRef;
@@ -150,6 +536,7 @@ type MachineCheckReport struct {
 	CheckedFiles       int                   `json:"checked_files"`
 	MissingFiles       []string              `json:"missing_files,omitempty"`
 	Findings           []MachineCheckFinding `json:"findings,omitempty"`
+	DoneCheckResults   []DoneCheckResult     `json:"done_check_results,omitempty"`
 	Summary            string                `json:"summary"`
 }
 
@@ -176,6 +563,10 @@ var diffHunkHeaderRe = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@
 //     incomplete placeholder markers (TODO: implement, FIXME,
 //     panic("not implemented"), NotImplementedError, PLACEHOLDER).
 func runMachineCheck(ctx context.Context, cwd, baseRef string) MachineCheckReport {
+	return runMachineCheckWithDoneChecks(ctx, cwd, baseRef, nil)
+}
+
+func runMachineCheckWithDoneChecks(ctx context.Context, cwd, baseRef string, doneChecks []store.DoneCheck) MachineCheckReport {
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {
 		return MachineCheckReport{Passed: true, Summary: "PASS (0 files)"}
@@ -295,7 +686,18 @@ func runMachineCheck(ctx context.Context, cwd, baseRef string) MachineCheckRepor
 		}
 	}
 
-	rep.Passed = len(rep.MissingFiles) == 0 && !rep.HasHardPlaceholder
+	// 6. Evaluate declarative 0-token DoneChecks if configured.
+	doneCheckFailed := false
+	if len(doneChecks) > 0 {
+		rep.DoneCheckResults = EvaluateDoneChecks(cwd, doneChecks)
+		for _, r := range rep.DoneCheckResults {
+			if r.Status == DoneCheckStatusFailed {
+				doneCheckFailed = true
+			}
+		}
+	}
+
+	rep.Passed = len(rep.MissingFiles) == 0 && !rep.HasHardPlaceholder && !doneCheckFailed
 	rep.Summary = formatMachineCheckSummary(rep)
 	return rep
 }
@@ -382,6 +784,15 @@ func formatMachineCheckSummary(rep MachineCheckReport) string {
 	}
 	if placeholderCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d placeholder(s)", placeholderCount))
+	}
+	failedDoneChecks := 0
+	for _, r := range rep.DoneCheckResults {
+		if r.Status == DoneCheckStatusFailed {
+			failedDoneChecks++
+		}
+	}
+	if failedDoneChecks > 0 {
+		parts = append(parts, fmt.Sprintf("%d done_check(s) failed", failedDoneChecks))
 	}
 	return fmt.Sprintf("FAIL (%d files: %s)", rep.CheckedFiles, strings.Join(parts, ", "))
 }
