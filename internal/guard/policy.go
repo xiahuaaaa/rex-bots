@@ -54,7 +54,7 @@ func (v Verdict) ToHookOutput() HookOutput {
 	}
 	return HookOutput{
 		Decision: d,
-		Reason:   v.Reason,
+		Reason:   SanitizeTerminalText(v.Reason),
 	}
 }
 
@@ -270,7 +270,8 @@ func (c RuleConfig) allowedSubpaths() []string {
 }
 
 // EvaluatePathAccess evaluates whether accessing (reading or writing) a path
-// hits a protected directory or escapes workspace boundaries.
+// hits a blocking device/non-regular file, a protected/sensitive path, or
+// escapes workspace boundaries.
 func EvaluatePathAccess(target string, write bool, cfg RuleConfig) Verdict {
 	if strings.TrimSpace(target) == "" {
 		return Verdict{Decision: DecisionAllow, Reason: "no path specified", RuleID: "empty-path"}
@@ -282,10 +283,14 @@ func EvaluatePathAccess(target string, write bool, cfg RuleConfig) Verdict {
 		cwd = cfg.WorkspaceRoot
 	}
 
+	if v, blocked := evaluateDeviceOrNonRegularPath(target, home, cwd); blocked {
+		return v
+	}
+
 	if matched, label := matchProtectedPath(target, home, cwd, cfg.protectedRoots(), cfg.allowedSubpaths()); matched {
 		return Verdict{
 			Decision: DecisionForceAsk,
-			Reason:   fmt.Sprintf("access to protected path %s requires confirmation", label),
+			Reason:   SanitizeTerminalText(fmt.Sprintf("access to protected path %s requires confirmation", label)),
 			RuleID:   "protected-path",
 		}
 	}
@@ -305,7 +310,7 @@ func EvaluatePathAccess(target string, write bool, cfg RuleConfig) Verdict {
 		if wsRoot != "" && resolved != "" && !inAllowedWrite {
 			return Verdict{
 				Decision: DecisionForceAsk,
-				Reason:   fmt.Sprintf("write to path %q outside workspace requires confirmation", target),
+				Reason:   SanitizeTerminalText(fmt.Sprintf("write to path %q outside workspace requires confirmation", target)),
 				RuleID:   "write-outside-workspace",
 			}
 		}
@@ -362,12 +367,15 @@ func evaluateSegment(seg shellSegment, cfg RuleConfig) Verdict {
 	protected := cfg.protectedRoots()
 	allowed := cfg.allowedSubpaths()
 
-	// Check redirect targets against protected paths.
+	// Check redirect targets against blocking devices/non-regular files and protected paths.
 	for _, target := range seg.redirects {
+		if v, blocked := evaluateDeviceOrNonRegularPath(target, home, cwd); blocked {
+			consider(v)
+		}
 		if matched, label := matchProtectedPath(target, home, cwd, protected, allowed); matched {
 			consider(Verdict{
 				Decision: DecisionForceAsk,
-				Reason:   fmt.Sprintf("redirection to protected path %s requires confirmation", label),
+				Reason:   SanitizeTerminalText(fmt.Sprintf("redirection to protected path %s requires confirmation", label)),
 				RuleID:   "protected-path-redirect",
 			})
 		}
@@ -377,13 +385,16 @@ func evaluateSegment(seg shellSegment, cfg RuleConfig) Verdict {
 		return best
 	}
 
-	// Check all tokens (including --flag=path forms) for protected path references.
+	// Check all tokens (including --flag=path forms) for blocking devices/non-regular files and protected paths.
 	for _, tok := range seg.tokens {
 		for _, cand := range extractPathCandidatesFromToken(tok) {
+			if v, blocked := evaluateDeviceOrNonRegularPath(cand, home, cwd); blocked {
+				consider(v)
+			}
 			if matched, label := matchProtectedPath(cand, home, cwd, protected, allowed); matched {
 				consider(Verdict{
 					Decision: DecisionForceAsk,
-					Reason:   fmt.Sprintf("command accesses protected path %s", label),
+					Reason:   SanitizeTerminalText(fmt.Sprintf("command accesses protected path %s", label)),
 					RuleID:   "protected-path",
 				})
 			}
@@ -968,6 +979,9 @@ func EvaluateWorker(input PreToolUseInput, cfg WorkerPolicyConfig) Verdict {
 
 	if _, isRead := readFileTools[toolName]; isRead {
 		for _, p := range paths {
+			if v, blocked := evaluateDeviceOrNonRegularPath(p, home, cwd); blocked {
+				return v
+			}
 			if isWorkerReadableAllowlistedPath(p, home, cwd, cfg.RexBotsHome, appDataDir) {
 				continue
 			}
@@ -1979,6 +1993,9 @@ func EvaluateChief(input PreToolUseInput, cfg ChiefPolicyConfig) Verdict {
 			}
 		}
 		for _, p := range paths {
+			if v, blocked := evaluateDeviceOrNonRegularPath(p, home, cwd); blocked {
+				return v
+			}
 			if isChiefGuardFile(p) {
 				return Verdict{
 					Decision: DecisionDeny,
@@ -2234,10 +2251,184 @@ func extractPathArgs(raw json.RawMessage) []string {
 	return paths
 }
 
+// staticBlockingDevicePaths lists blocking or infinite device paths that must
+// never be read from or written to (preventing hangs and unbounded reads).
+// /dev/null is intentionally NOT in this set and remains allowed.
+var staticBlockingDevicePaths = map[string]struct{}{
+	"/dev/zero":    {},
+	"/dev/random":  {},
+	"/dev/urandom": {},
+	"/dev/tty":     {},
+	"/dev/full":    {},
+	"/dev/stdin":   {},
+	"/dev/stdout":  {},
+	"/dev/stderr":  {},
+	"/dev/fd/0":    {},
+	"/dev/fd/1":    {},
+	"/dev/fd/2":    {},
+}
+
+// safeEnvExampleNames lists non-secret template/example .env.* filenames
+// explicitly exempted from arbitrary-depth .env.* sensitive file protection.
+var safeEnvExampleNames = map[string]struct{}{
+	".env.example":  {},
+	".env.sample":   {},
+	".env.template": {},
+	".env.dist":     {},
+	".env.defaults": {},
+}
+
+func isBlockingDevicePath(raw, resolved string) (bool, string) {
+	check := func(p string) (bool, string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return false, ""
+		}
+		cleaned := filepath.ToSlash(filepath.Clean(p))
+		if cleaned == "/dev/null" {
+			return false, ""
+		}
+		if _, ok := staticBlockingDevicePaths[cleaned]; ok {
+			return true, cleaned
+		}
+		// Match /proc/<pid|self|thread-self>/fd/{0,1,2}.
+		if strings.HasPrefix(cleaned, "/proc/") {
+			parts := strings.Split(strings.TrimPrefix(cleaned, "/proc/"), "/")
+			if len(parts) == 3 && parts[0] != "" && parts[1] == "fd" &&
+				(parts[2] == "0" || parts[2] == "1" || parts[2] == "2") {
+				return true, cleaned
+			}
+		}
+		return false, ""
+	}
+	if hit, label := check(raw); hit {
+		return true, label
+	}
+	if hit, label := check(resolved); hit {
+		return true, label
+	}
+	return false, ""
+}
+
+func checkNonRegularFile(resolved string) (bool, string) {
+	if resolved == "" || filepath.Clean(resolved) == "/dev/null" {
+		return false, ""
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.IsDir() {
+		return false, ""
+	}
+	mode := info.Mode()
+	switch {
+	case mode&os.ModeNamedPipe != 0:
+		return true, "named pipe (FIFO)"
+	case mode&os.ModeSocket != 0:
+		return true, "Unix domain socket"
+	case mode&os.ModeDevice != 0 || mode&os.ModeCharDevice != 0:
+		return true, "device file"
+	default:
+		return false, ""
+	}
+}
+
+func evaluateDeviceOrNonRegularPath(target, home, cwd string) (Verdict, bool) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || trimmed == "/dev/null" {
+		return Verdict{}, false
+	}
+	resolved := resolveCandidatePath(trimmed, home, cwd)
+	if hit, label := isBlockingDevicePath(trimmed, resolved); hit {
+		return Verdict{
+			Decision: DecisionDeny,
+			Reason:   SanitizeTerminalText(fmt.Sprintf("access to blocking/infinite device path %s is forbidden", label)),
+			RuleID:   "blocking-device",
+		}, true
+	}
+	if hit, kind := checkNonRegularFile(resolved); hit {
+		return Verdict{
+			Decision: DecisionDeny,
+			Reason:   SanitizeTerminalText(fmt.Sprintf("access to non-regular file (%s) %q is forbidden", kind, trimmed)),
+			RuleID:   "non-regular-file",
+		}, true
+	}
+	return Verdict{}, false
+}
+
+// matchSensitiveArbitraryDepthPath protects sensitive directories and secret
+// file patterns at ANY repo or subdirectory depth:
+//   - **/.ssh/**, **/.aws/**, **/.gnupg/**, **/.kube/**
+//   - **/.env and **/.env.* (exempting safe templates: .env.example, .env.sample, .env.template, .env.dist, .env.defaults)
+//   - **/*.key, **/*.pem, **/*.p12, **/*.pfx
+//   - **/.npmrc, **/id_rsa, **/id_ed25519, **/id_dsa, **/id_ecdsa
+func matchSensitiveArbitraryDepthPath(raw, resolved string) (bool, string) {
+	check := func(p string) (bool, string) {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
+			return false, ""
+		}
+		slash := filepath.ToSlash(filepath.Clean(p))
+		if slash == "" || slash == "." || slash == "/" {
+			return false, ""
+		}
+		parts := strings.Split(slash, "/")
+		for _, seg := range parts {
+			low := strings.ToLower(seg)
+			switch low {
+			case ".ssh":
+				return true, "**/.ssh/**"
+			case ".aws":
+				return true, "**/.aws/**"
+			case ".gnupg":
+				return true, "**/.gnupg/**"
+			case ".kube":
+				return true, "**/.kube/**"
+			}
+		}
+		base := strings.ToLower(parts[len(parts)-1])
+		switch base {
+		case ".env":
+			return true, "**/.env"
+		case ".npmrc":
+			return true, "**/.npmrc"
+		case "id_rsa":
+			return true, "**/id_rsa"
+		case "id_ed25519":
+			return true, "**/id_ed25519"
+		case "id_dsa":
+			return true, "**/id_dsa"
+		case "id_ecdsa":
+			return true, "**/id_ecdsa"
+		}
+		if strings.HasPrefix(base, ".env.") && len(base) > len(".env.") {
+			if _, safe := safeEnvExampleNames[base]; !safe {
+				return true, "**/.env.*"
+			}
+		}
+		for _, ext := range []string{".key", ".pem", ".p12", ".pfx"} {
+			if strings.HasSuffix(base, ext) && len(base) > len(ext) {
+				return true, "**/*" + ext
+			}
+		}
+		return false, ""
+	}
+	if hit, label := check(resolved); hit {
+		return true, label
+	}
+	return check(raw)
+}
+
 func matchProtectedPath(raw, home, cwd string, protectedRoots, allowedSubpaths []string) (bool, string) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return false, ""
+	}
+
+	resolved := resolveCandidatePath(trimmed, home, cwd)
+
+	// Arbitrary-depth sensitive files/directories are always protected, even inside
+	// a worker worktree or allowed subpath.
+	if hit, label := matchSensitiveArbitraryDepthPath(trimmed, resolved); hit {
+		return true, label
 	}
 
 	// Literal home-relative match first so expressions like "~/.ssh/id_rsa" or
@@ -2245,8 +2436,8 @@ func matchProtectedPath(raw, home, cwd string, protectedRoots, allowedSubpaths [
 	if rel, ok := stripHomeVarPrefix(trimmed); ok {
 		cleanRel := cleanRelativePath(rel)
 		if home != "" {
-			resolved := resolveCandidatePath(filepath.Join(home, cleanRel), home, "")
-			if isAllowedSubpath(resolved, allowedSubpaths) {
+			homeResolved := resolveCandidatePath(filepath.Join(home, cleanRel), home, "")
+			if isAllowedSubpath(homeResolved, allowedSubpaths) {
 				return false, ""
 			}
 		}
@@ -2257,7 +2448,6 @@ func matchProtectedPath(raw, home, cwd string, protectedRoots, allowedSubpaths [
 		}
 	}
 
-	resolved := resolveCandidatePath(trimmed, home, cwd)
 	if resolved == "" {
 		return false, ""
 	}

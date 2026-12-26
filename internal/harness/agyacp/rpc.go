@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // RPCError represents a JSON-RPC 2.0 error object.
@@ -18,6 +19,13 @@ type RPCError struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+func (e *RPCError) ErrorCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.Code
 }
 
 func (e *RPCError) Error() string {
@@ -306,8 +314,37 @@ func (c *rpcConn) failAll(err error) {
 	}
 }
 
+func (c *rpcConn) close(err error) {
+	if err == nil {
+		err = io.EOF
+	}
+	c.failAll(err)
+}
+
 func (c *rpcConn) waitReadDone() {
 	<-c.readDone
+}
+
+// waitReadDoneTimeout waits up to timeout for readLoop to exit, returning true
+// if it finished within the bound or false if it timed out (for example when a
+// grandchild process inherited stdout and keeps the pipe open).
+func (c *rpcConn) waitReadDoneTimeout(timeout time.Duration) bool {
+	if timeout <= 0 {
+		select {
+		case <-c.readDone:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-c.readDone:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func cloneRaw(raw json.RawMessage) json.RawMessage {
