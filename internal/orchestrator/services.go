@@ -425,8 +425,24 @@ func (o *Orchestrator) SpaceContextWrite(ctx context.Context, p ipc.SpaceContext
 	}
 	nextContent = tidiedContent
 
+	archivePath := ""
+	if didTidy && strings.TrimSpace(archiveChunk) != "" {
+		archivePath = filepath.Join(filepath.Dir(absCtxPath), "context-archive.md")
+		existingArchive, _ := os.ReadFile(archivePath)
+		var combined []byte
+		if len(existingArchive) == 0 {
+			combined = append(combined, []byte(fmt.Sprintf("# Context Archive: %s (%s)\n", curSpace.Name, curSpace.Slug))...)
+		} else {
+			combined = append(combined, existingArchive...)
+		}
+		combined = append(combined, []byte(archiveChunk)...)
+		if err := config.WriteFileAtomic(archivePath, combined, config.FilePerm); err != nil {
+			return nil, fmt.Errorf("orchestrator: write context-archive.md: %w", err)
+		}
+	}
+
 	// Re-check latest.revision atomically via optimistic lock BEFORE committing
-	// the write (and archive) to disk so concurrent writers never get clobbered.
+	// context.md to disk so concurrent writers never get clobbered.
 	updated, err := o.store.BumpSpaceContextRevision(ctx, p.SpaceID, p.ExpectedRevision)
 	if err != nil {
 		if errors.Is(err, store.ErrVersionConflict) {
@@ -435,22 +451,6 @@ func (o *Orchestrator) SpaceContextWrite(ctx context.Context, p ipc.SpaceContext
 			}
 		}
 		return nil, err
-	}
-
-	archivePath := ""
-	if didTidy && strings.TrimSpace(archiveChunk) != "" {
-		archivePath = filepath.Join(filepath.Dir(absCtxPath), "context-archive.md")
-		existingArchive, _ := os.ReadFile(archivePath)
-		var combined []byte
-		if len(existingArchive) == 0 {
-			combined = append(combined, []byte(fmt.Sprintf("# Context Archive: %s (%s)\n", updated.Name, updated.Slug))...)
-		} else {
-			combined = append(combined, existingArchive...)
-		}
-		combined = append(combined, []byte(archiveChunk)...)
-		if err := config.WriteFileAtomic(archivePath, combined, config.FilePerm); err != nil {
-			return nil, fmt.Errorf("orchestrator: write context-archive.md: %w", err)
-		}
 	}
 
 	if err := config.WriteFileAtomic(absCtxPath, []byte(nextContent), config.FilePerm); err != nil {

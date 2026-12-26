@@ -232,6 +232,14 @@ func cleanStaleSocket(sockPath string) error {
 	return cleanStaleSocketWithPID(sockPath, "")
 }
 
+// CleanStaleSocketWithPID probes sockPath for a live listener and, if
+// unresponsive, consults pidPath's PID+start-time lease before removing the
+// stale socket file. A lease owned by the current process (os.Getpid()) is
+// permitted to reclaim its own stale socket.
+func CleanStaleSocketWithPID(sockPath, pidPath string) error {
+	return cleanStaleSocketWithPID(sockPath, pidPath)
+}
+
 func cleanStaleSocketWithPID(sockPath, pidPath string) error {
 	info, err := os.Lstat(sockPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -263,7 +271,9 @@ func cleanStaleSocketWithPID(sockPath, pidPath string) error {
 		state, lease, inspectErr := config.InspectPIDLease(leasePath)
 		switch state {
 		case config.LeaseStateActive:
-			return fmt.Errorf("%w: %s (owner pid=%d still active)", ErrSocketInUse, sockPath, lease.PID)
+			if lease.PID != os.Getpid() {
+				return fmt.Errorf("%w: %s (owner pid=%d still active)", ErrSocketInUse, sockPath, lease.PID)
+			}
 		case config.LeaseStateIndeterminate:
 			return fmt.Errorf("ipc: refusing to delete socket %s: pid lease %s is indeterminate: %v", sockPath, leasePath, inspectErr)
 		case config.LeaseStateDead:

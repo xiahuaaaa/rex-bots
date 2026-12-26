@@ -650,9 +650,32 @@ func TestCron_ActiveHoursAndSleepDriftGuard(t *testing.T) {
 		t.Fatalf("CreateCronJob ok: %v", err)
 	}
 
+	// 4. Due job with invalid active_hours/timezone in DB -> fails closed with error_invalid_active_hours.
+	badHoursJob, err := st.CreateCronJob(ctx, store.CreateCronJobParams{
+		SpaceID:          sp.ID,
+		Name:             "bad-hours-job",
+		ScheduleExpr:     "every:10m",
+		DispatchSpecJSON: string(specJSON),
+		ActiveHours:      "09:00-22:00",
+		Timezone:         "Invalid/Zone",
+		Enabled:          boolPtr(true),
+		NextRunAt:        now.Add(-1 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateCronJob badHours: %v", err)
+	}
+
 	fired := orch.runDueCronJobsAt(ctx, now)
 	if fired != 1 {
-		t.Fatalf("expected exactly 1 job fired (2 skipped), got %d", fired)
+		t.Fatalf("expected exactly 1 job fired (3 skipped/errored), got %d", fired)
+	}
+
+	gotBadHours, err := st.GetCronJob(ctx, badHoursJob.ID)
+	if err != nil {
+		t.Fatalf("GetCronJob badHours: %v", err)
+	}
+	if gotBadHours.LastStatus != "error_invalid_active_hours" || !gotBadHours.NextRunAt.After(now) {
+		t.Fatalf("badHours job: status=%q nextRun=%v", gotBadHours.LastStatus, gotBadHours.NextRunAt)
 	}
 
 	gotDrift, err := st.GetCronJob(ctx, driftJob.ID)
@@ -690,5 +713,32 @@ func TestCron_ActiveHoursAndSleepDriftGuard(t *testing.T) {
 	})
 	if err != nil || !strings.Contains(string(rawParams), `"done_checks"`) {
 		t.Fatalf("DoneChecks JSON marshal failed: %s err=%v", string(rawParams), err)
+	}
+}
+
+func TestDoneChecks_SymlinkEscapeDowngradesToUnchecked(t *testing.T) {
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("top-secret\n"), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+
+	workspace := t.TempDir()
+	linkPath := filepath.Join(workspace, "escape.txt")
+	if err := os.Symlink(secretPath, linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	results := EvaluateDoneChecks(workspace, []store.DoneCheck{
+		{Kind: "file_exists", Path: "escape.txt"},
+		{Kind: "contains", Path: "escape.txt", Pattern: "top-secret"},
+	})
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results, got %d", len(results))
+	}
+	for i, r := range results {
+		if r.Status != DoneCheckStatusUnchecked {
+			t.Fatalf("result[%d]: expected unchecked for symlink escape, got %+v", i, r)
+		}
 	}
 }

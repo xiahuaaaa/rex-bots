@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -45,29 +46,46 @@ func TestMapError_ContextConflictRichPayload(t *testing.T) {
 }
 
 func TestCleanStaleSocketWithPID_LeaseStates(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("/tmp", "rbsock-")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
 	sockPath := filepath.Join(dir, "daemon.sock")
 	pidPath := filepath.Join(dir, "daemon.pid")
 
-	// Create a real stale Unix socket file on disk (no active listener).
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("net.Listen unix: %v", err)
-	}
-	if uln, ok := ln.(*net.UnixListener); ok {
-		uln.SetUnlinkOnClose(false)
-	}
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close unix listener: %v", err)
+	createStaleSocket := func() {
+		t.Helper()
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("net.Listen unix: %v", err)
+		}
+		if uln, ok := ln.(*net.UnixListener); ok {
+			uln.SetUnlinkOnClose(false)
+		}
+		if err := ln.Close(); err != nil {
+			t.Fatalf("close unix listener: %v", err)
+		}
 	}
 
-	// 1. Active PID lease (current process) -> refuse to delete stale socket file.
-	if _, err := config.WritePIDLease(pidPath, os.Getpid()); err != nil {
-		t.Fatalf("WritePIDLease: %v", err)
+	createStaleSocket()
+
+	// 1. Active PID lease owned by another live process -> refuse to delete stale socket file.
+	sleeper := exec.Command("sleep", "30")
+	if err := sleeper.Start(); err != nil {
+		t.Fatalf("start helper process: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = sleeper.Process.Kill()
+		_ = sleeper.Wait()
+	})
+	if _, err := config.WritePIDLease(pidPath, sleeper.Process.Pid); err != nil {
+		t.Fatalf("WritePIDLease other pid: %v", err)
 	}
 	err = cleanStaleSocketWithPID(sockPath, pidPath)
 	if !errors.Is(err, ErrSocketInUse) {
-		t.Fatalf("active lease: expected ErrSocketInUse, got %v", err)
+		t.Fatalf("active other-process lease: expected ErrSocketInUse, got %v", err)
 	}
 	if _, statErr := os.Stat(sockPath); statErr != nil {
 		t.Fatalf("active lease must not delete socket file: %v", statErr)
@@ -85,7 +103,19 @@ func TestCleanStaleSocketWithPID_LeaseStates(t *testing.T) {
 		t.Fatalf("indeterminate lease must not delete socket file: %v", statErr)
 	}
 
-	// 3. Dead PID lease (non-existent PID) -> safe to reclaim stale socket.
+	// 3. Active PID lease owned by current process (os.Getpid()) -> permitted to reclaim stale socket.
+	if _, err := config.WritePIDLease(pidPath, os.Getpid()); err != nil {
+		t.Fatalf("WritePIDLease self pid: %v", err)
+	}
+	if err := cleanStaleSocketWithPID(sockPath, pidPath); err != nil {
+		t.Fatalf("self lease: expected clean reclaim, got %v", err)
+	}
+	if _, statErr := os.Stat(sockPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("self lease should remove stale socket, statErr=%v", statErr)
+	}
+
+	// 4. Dead PID lease (non-existent PID) -> safe to reclaim stale socket.
+	createStaleSocket()
 	deadLease := config.PIDLease{
 		SchemaVersion: config.PIDLeaseSchemaVersion,
 		PID:           99999999,

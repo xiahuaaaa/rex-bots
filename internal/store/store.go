@@ -152,6 +152,7 @@ func buildDSN(absPath string) string {
 		Path:   absPath,
 	}
 	q := url.Values{}
+	q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", DefaultBusyTimeoutMS))
 	q.Add("_pragma", "foreign_keys(1)")

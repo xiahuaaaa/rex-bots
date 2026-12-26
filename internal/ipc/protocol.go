@@ -482,7 +482,6 @@ type ItemCreateParams struct {
 	Summary    string             `json:"summary,omitempty"`
 	DetailPath string             `json:"detail_path,omitempty"`
 	Options    []store.ItemOption `json:"options,omitempty"`
-	DoneChecks []store.DoneCheck  `json:"done_checks,omitempty"`
 }
 
 type ItemSetNeedsYouParams struct {

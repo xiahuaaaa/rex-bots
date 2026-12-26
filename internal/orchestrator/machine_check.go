@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -248,14 +249,52 @@ func resolveSafeCheckPath(cleanRoot, relPath string) (string, bool) {
 		return "", false
 	}
 	joined := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(relPath)))
-	if joined == cleanRoot {
-		return joined, true
-	}
-	prefix := cleanRoot + string(filepath.Separator)
-	if !strings.HasPrefix(joined, prefix) {
+	if !isWithinRoot(cleanRoot, joined) {
 		return "", false
 	}
-	return joined, true
+
+	realRoot := cleanRoot
+	if evalRoot, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+		realRoot = filepath.Clean(evalRoot)
+	}
+
+	if evalTarget, err := filepath.EvalSymlinks(joined); err == nil {
+		evalTarget = filepath.Clean(evalTarget)
+		if !isWithinRoot(realRoot, evalTarget) {
+			return "", false
+		}
+		return evalTarget, true
+	} else if !os.IsNotExist(err) {
+		return "", false
+	}
+
+	// Target does not exist (or is a dangling symlink). Reject dangling symlinks
+	// conservatively and verify the nearest existing ancestor stays within realRoot.
+	if lfi, lErr := os.Lstat(joined); lErr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	cur := filepath.Dir(joined)
+	for {
+		if evalAncestor, err := filepath.EvalSymlinks(cur); err == nil {
+			if !isWithinRoot(realRoot, filepath.Clean(evalAncestor)) {
+				return "", false
+			}
+			return joined, true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || !isWithinRoot(cleanRoot, parent) {
+			return "", false
+		}
+		cur = parent
+	}
+}
+
+func isWithinRoot(root, candidate string) bool {
+	if candidate == root {
+		return true
+	}
+	prefix := root + string(filepath.Separator)
+	return strings.HasPrefix(candidate, prefix)
 }
 
 func readFileBoundedForCheck(absPath string, maxBytes int64) ([]byte, string, string) {
@@ -269,12 +308,24 @@ func readFileBoundedForCheck(absPath string, maxBytes int64) ([]byte, string, st
 	if fi.IsDir() {
 		return nil, DoneCheckStatusUnchecked, "target is a directory"
 	}
+	if !fi.Mode().IsRegular() {
+		return nil, DoneCheckStatusUnchecked, "target is not a regular file"
+	}
 	if fi.Size() > maxBytes {
 		return nil, DoneCheckStatusUnchecked, fmt.Sprintf("file exceeds %d byte cap (%d bytes)", maxBytes, fi.Size())
 	}
-	raw, err := os.ReadFile(absPath)
+	f, err := os.Open(absPath)
 	if err != nil {
 		return nil, DoneCheckStatusUnchecked, "read error: " + err.Error()
+	}
+	defer func() { _ = f.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, DoneCheckStatusUnchecked, "read error: " + err.Error()
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, DoneCheckStatusUnchecked, fmt.Sprintf("file exceeds %d byte cap", maxBytes)
 	}
 	if !utf8.Valid(raw) || strings.ContainsRune(string(raw), '\x00') {
 		return nil, DoneCheckStatusUnchecked, "binary or non-UTF-8 file"

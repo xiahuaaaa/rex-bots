@@ -194,6 +194,7 @@ func (s *Store) RunRetentionSweep(ctx context.Context, cfg RetentionConfig, now 
 
 	// 1. Prune old completed channel_outbox rows (excluding protected item/dispatch IDs).
 	outboxCutoff := formatTime(now.Add(-cfg.OutboxRetention))
+	var outboxCurTS, outboxCurID string
 	for {
 		batch := remaining()
 		if batch == 0 {
@@ -202,19 +203,21 @@ func (s *Store) RunRetentionSweep(ctx context.Context, cfg RetentionConfig, now 
 		if err := maybeYield(); err != nil {
 			return rep, err
 		}
-		deleted, err := s.pruneOutboxBatch(ctx, outboxCutoff, batch, protected)
+		deleted, nextTS, nextID, exhausted, err := s.pruneOutboxBatch(ctx, outboxCutoff, outboxCurTS, outboxCurID, batch, protected)
 		if err != nil {
 			return rep, err
 		}
 		rep.PrunedOutbox += deleted
 		rep.TotalPruned += deleted
-		if deleted == 0 {
+		outboxCurTS, outboxCurID = nextTS, nextID
+		if exhausted {
 			break
 		}
 	}
 
 	// 2. Prune old completed chief_inbox rows (excluding protected item/dispatch IDs).
 	inboxCutoff := formatTime(now.Add(-cfg.ChiefInboxRetention))
+	var inboxCurTS, inboxCurID string
 	for {
 		batch := remaining()
 		if batch == 0 {
@@ -223,19 +226,21 @@ func (s *Store) RunRetentionSweep(ctx context.Context, cfg RetentionConfig, now 
 		if err := maybeYield(); err != nil {
 			return rep, err
 		}
-		deleted, err := s.pruneChiefInboxBatch(ctx, inboxCutoff, batch, protected)
+		deleted, nextTS, nextID, exhausted, err := s.pruneChiefInboxBatch(ctx, inboxCutoff, inboxCurTS, inboxCurID, batch, protected)
 		if err != nil {
 			return rep, err
 		}
 		rep.PrunedChiefInbox += deleted
 		rep.TotalPruned += deleted
-		if deleted == 0 {
+		inboxCurTS, inboxCurID = nextTS, nextID
+		if exhausted {
 			break
 		}
 	}
 
 	// 3. Prune old turn_metrics rows (excluding protected item/dispatch IDs).
 	metricsCutoff := formatTime(now.Add(-cfg.MetricsRetention))
+	var metricsLastID int64
 	for {
 		batch := remaining()
 		if batch == 0 {
@@ -244,61 +249,87 @@ func (s *Store) RunRetentionSweep(ctx context.Context, cfg RetentionConfig, now 
 		if err := maybeYield(); err != nil {
 			return rep, err
 		}
-		deleted, err := s.pruneMetricsBatch(ctx, metricsCutoff, batch, protected)
+		deleted, nextID, exhausted, err := s.pruneMetricsBatch(ctx, metricsCutoff, metricsLastID, batch, protected)
 		if err != nil {
 			return rep, err
 		}
 		rep.PrunedMetrics += deleted
 		rep.TotalPruned += deleted
-		if deleted == 0 {
+		metricsLastID = nextID
+		if exhausted {
 			break
 		}
 	}
 
-	// 4. Incremental vacuum when time budget remains.
+	// 4. Incremental vacuum when time budget remains and auto_vacuum == INCREMENTAL (2).
 	if time.Now().Before(deadline) {
 		if err := maybeYield(); err != nil {
 			return rep, err
 		}
-		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", cfg.VacuumPages)); err == nil {
-			rep.Vacuumed = true
+		var autoVacuumMode int
+		if err := s.db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&autoVacuumMode); err == nil && autoVacuumMode == 2 {
+			if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA incremental_vacuum(%d)", cfg.VacuumPages)); err == nil {
+				rep.Vacuumed = true
+			}
 		}
 	}
 
 	return rep, nil
 }
 
-func (s *Store) pruneOutboxBatch(ctx context.Context, cutoff string, limit int, protected ProtectedIDs) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, COALESCE(item_id, '')
-		FROM channel_outbox
-		WHERE status IN ('sent', 'failed', 'expired', 'dismissed') AND created_at < ?
-		ORDER BY created_at ASC
-		LIMIT ?`, cutoff, limit*2)
-	if err != nil {
-		return 0, fmt.Errorf("store: select stale channel_outbox: %w", err)
+func (s *Store) pruneOutboxBatch(ctx context.Context, cutoff, cursorTS, cursorID string, limit int, protected ProtectedIDs) (deleted int, nextTS, nextID string, exhausted bool, err error) {
+	pageLimit := limit * 2
+	var rows *sql.Rows
+	if cursorID == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, created_at, COALESCE(item_id, ''), COALESCE(dispatch_id, '')
+			FROM channel_outbox
+			WHERE status IN ('sent', 'failed', 'expired', 'dismissed') AND created_at < ?
+			ORDER BY created_at ASC, id ASC
+			LIMIT ?`, cutoff, pageLimit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, created_at, COALESCE(item_id, ''), COALESCE(dispatch_id, '')
+			FROM channel_outbox
+			WHERE status IN ('sent', 'failed', 'expired', 'dismissed') AND created_at < ?
+			  AND (created_at > ? OR (created_at = ? AND id > ?))
+			ORDER BY created_at ASC, id ASC
+			LIMIT ?`, cutoff, cursorTS, cursorTS, cursorID, pageLimit)
 	}
+	if err != nil {
+		return 0, cursorTS, cursorID, true, fmt.Errorf("store: select stale channel_outbox: %w", err)
+	}
+	nextTS, nextID = cursorTS, cursorID
 	var toDelete []string
+	scanned := 0
+	hitLimit := false
 	for rows.Next() {
-		var id, itemID string
-		if sErr := rows.Scan(&id, &itemID); sErr != nil {
+		var id, createdAt, itemID, dispID string
+		if sErr := rows.Scan(&id, &createdAt, &itemID, &dispID); sErr != nil {
 			_ = rows.Close()
-			return 0, sErr
+			return 0, nextTS, nextID, true, sErr
 		}
-		if isProtectedRef(itemID, "", protected) {
+		scanned++
+		nextTS, nextID = createdAt, id
+		if isProtectedRef(itemID, dispID, protected) {
 			continue
 		}
 		toDelete = append(toDelete, id)
 		if len(toDelete) >= limit {
+			hitLimit = true
 			break
 		}
 	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return 0, nextTS, nextID, true, rErr
+	}
 	_ = rows.Close()
+	exhausted = !hitLimit && scanned < pageLimit
 	if len(toDelete) == 0 {
-		return 0, nil
+		return 0, nextTS, nextID, exhausted, nil
 	}
 
-	deleted := 0
 	err = s.withBackgroundWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range toDelete {
 			res, execErr := tx.ExecContext(ctx, `DELETE FROM channel_outbox WHERE id = ?`, id)
@@ -311,40 +342,62 @@ func (s *Store) pruneOutboxBatch(ctx context.Context, cutoff string, limit int, 
 		}
 		return nil
 	})
-	return deleted, err
+	return deleted, nextTS, nextID, exhausted, err
 }
 
-func (s *Store) pruneChiefInboxBatch(ctx context.Context, cutoff string, limit int, protected ProtectedIDs) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, COALESCE(item_id, ''), COALESCE(dispatch_id, '')
-		FROM chief_inbox
-		WHERE status IN ('delivered', 'acked', 'expired', 'dead_letter') AND created_at < ?
-		ORDER BY created_at ASC
-		LIMIT ?`, cutoff, limit*2)
-	if err != nil {
-		return 0, fmt.Errorf("store: select stale chief_inbox: %w", err)
+func (s *Store) pruneChiefInboxBatch(ctx context.Context, cutoff, cursorTS, cursorID string, limit int, protected ProtectedIDs) (deleted int, nextTS, nextID string, exhausted bool, err error) {
+	pageLimit := limit * 2
+	var rows *sql.Rows
+	if cursorID == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, created_at, COALESCE(item_id, ''), COALESCE(dispatch_id, '')
+			FROM chief_inbox
+			WHERE status IN ('delivered', 'acked', 'expired', 'dead_letter') AND created_at < ?
+			ORDER BY created_at ASC, id ASC
+			LIMIT ?`, cutoff, pageLimit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, created_at, COALESCE(item_id, ''), COALESCE(dispatch_id, '')
+			FROM chief_inbox
+			WHERE status IN ('delivered', 'acked', 'expired', 'dead_letter') AND created_at < ?
+			  AND (created_at > ? OR (created_at = ? AND id > ?))
+			ORDER BY created_at ASC, id ASC
+			LIMIT ?`, cutoff, cursorTS, cursorTS, cursorID, pageLimit)
 	}
+	if err != nil {
+		return 0, cursorTS, cursorID, true, fmt.Errorf("store: select stale chief_inbox: %w", err)
+	}
+	nextTS, nextID = cursorTS, cursorID
 	var toDelete []string
+	scanned := 0
+	hitLimit := false
 	for rows.Next() {
-		var id, itemID, dispID string
-		if sErr := rows.Scan(&id, &itemID, &dispID); sErr != nil {
+		var id, createdAt, itemID, dispID string
+		if sErr := rows.Scan(&id, &createdAt, &itemID, &dispID); sErr != nil {
 			_ = rows.Close()
-			return 0, sErr
+			return 0, nextTS, nextID, true, sErr
 		}
+		scanned++
+		nextTS, nextID = createdAt, id
 		if isProtectedRef(itemID, dispID, protected) {
 			continue
 		}
 		toDelete = append(toDelete, id)
 		if len(toDelete) >= limit {
+			hitLimit = true
 			break
 		}
 	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return 0, nextTS, nextID, true, rErr
+	}
 	_ = rows.Close()
+	exhausted = !hitLimit && scanned < pageLimit
 	if len(toDelete) == 0 {
-		return 0, nil
+		return 0, nextTS, nextID, exhausted, nil
 	}
 
-	deleted := 0
 	err = s.withBackgroundWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range toDelete {
 			res, execErr := tx.ExecContext(ctx, `DELETE FROM chief_inbox WHERE id = ?`, id)
@@ -357,20 +410,24 @@ func (s *Store) pruneChiefInboxBatch(ctx context.Context, cutoff string, limit i
 		}
 		return nil
 	})
-	return deleted, err
+	return deleted, nextTS, nextID, exhausted, err
 }
 
-func (s *Store) pruneMetricsBatch(ctx context.Context, cutoff string, limit int, protected ProtectedIDs) (int, error) {
+func (s *Store) pruneMetricsBatch(ctx context.Context, cutoff string, lastID int64, limit int, protected ProtectedIDs) (deleted int, nextID int64, exhausted bool, err error) {
+	pageLimit := limit * 2
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, COALESCE(item_id, ''), COALESCE(dispatch_id, '')
 		FROM turn_metrics
-		WHERE created_at < ?
+		WHERE created_at < ? AND id > ?
 		ORDER BY id ASC
-		LIMIT ?`, cutoff, limit*2)
+		LIMIT ?`, cutoff, lastID, pageLimit)
 	if err != nil {
-		return 0, fmt.Errorf("store: select stale turn_metrics: %w", err)
+		return 0, lastID, true, fmt.Errorf("store: select stale turn_metrics: %w", err)
 	}
+	nextID = lastID
 	var toDelete []int64
+	scanned := 0
+	hitLimit := false
 	for rows.Next() {
 		var (
 			id     int64
@@ -379,22 +436,29 @@ func (s *Store) pruneMetricsBatch(ctx context.Context, cutoff string, limit int,
 		)
 		if sErr := rows.Scan(&id, &itemID, &dispID); sErr != nil {
 			_ = rows.Close()
-			return 0, sErr
+			return 0, nextID, true, sErr
 		}
+		scanned++
+		nextID = id
 		if isProtectedRef(itemID, dispID, protected) {
 			continue
 		}
 		toDelete = append(toDelete, id)
 		if len(toDelete) >= limit {
+			hitLimit = true
 			break
 		}
 	}
+	if rErr := rows.Err(); rErr != nil {
+		_ = rows.Close()
+		return 0, nextID, true, rErr
+	}
 	_ = rows.Close()
+	exhausted = !hitLimit && scanned < pageLimit
 	if len(toDelete) == 0 {
-		return 0, nil
+		return 0, nextID, exhausted, nil
 	}
 
-	deleted := 0
 	err = s.withBackgroundWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range toDelete {
 			res, execErr := tx.ExecContext(ctx, `DELETE FROM turn_metrics WHERE id = ?`, id)
@@ -407,7 +471,7 @@ func (s *Store) pruneMetricsBatch(ctx context.Context, cutoff string, limit int,
 		}
 		return nil
 	})
-	return deleted, err
+	return deleted, nextID, exhausted, err
 }
 
 func isProtectedRef(itemID, dispatchID string, protected ProtectedIDs) bool {

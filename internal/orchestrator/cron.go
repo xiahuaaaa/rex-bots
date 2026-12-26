@@ -121,7 +121,11 @@ func (o *Orchestrator) runDueCronJobsAt(ctx context.Context, now time.Time) int 
 		}
 		if strings.TrimSpace(job.ActiveHours) != "" {
 			inWindow, wErr := IsWithinActiveHours(now, job.ActiveHours, job.Timezone)
-			if wErr == nil && !inWindow {
+			if wErr != nil {
+				_, _ = o.store.RecordCronJobRun(ctx, job.ID, now, nextRun, "error_invalid_active_hours")
+				continue
+			}
+			if !inWindow {
 				_, _ = o.store.RecordCronJobRun(ctx, job.ID, now, nextRun, "skipped_inactive_hours")
 				continue
 			}
