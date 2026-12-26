@@ -3,6 +3,7 @@ package guard
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,26 +23,28 @@ const (
 // space or dispatch. Rules are strictly evaluated AFTER the unbypassable
 // high-risk blacklist (IsHardBlockedFromRule).
 type PermissionRule struct {
-	ID         string `json:"id,omitempty"`
-	Scope      string `json:"scope"` // "space" | "dispatch" | "global"
-	SpaceID    string `json:"space_id,omitempty"`
-	DispatchID string `json:"dispatch_id,omitempty"`
-	ToolClass  string `json:"tool_class"` // "read" | "write" | "command"
-	MatchKind  string `json:"match_kind"` // "path_prefix" | "exact_path" | "cmd_segment"
-	Pattern    string `json:"pattern"`
-	Signature  string `json:"signature"`
-	Decision   string `json:"decision,omitempty"` // "allow"
-	Reason     string `json:"reason,omitempty"`
+	ID           string `json:"id,omitempty"`
+	Scope        string `json:"scope"` // "space" | "dispatch" | "global"
+	SpaceID      string `json:"space_id,omitempty"`
+	DispatchID   string `json:"dispatch_id,omitempty"`
+	ToolClass    string `json:"tool_class"` // "read" | "write" | "command"
+	MatchKind    string `json:"match_kind"` // "path_prefix" | "exact_path" | "cmd_segment"
+	Pattern      string `json:"pattern"`
+	ResolvedPath string `json:"resolved_path,omitempty"` // Canonical realpath recorded at rule creation for symlink TOCTOU verification.
+	Signature    string `json:"signature"`
+	Decision     string `json:"decision,omitempty"` // "allow"
+	Reason       string `json:"reason,omitempty"`
 }
 
 // RuleSignature is the deterministic, canonical rule specification derived from
 // a safe-to-remember WorkerPermissionInput (driving "[A] Allow similar (space)").
 type RuleSignature struct {
-	ToolClass string `json:"tool_class"`
-	MatchKind string `json:"match_kind"`
-	Pattern   string `json:"pattern"`
-	Signature string `json:"signature"`
-	Label     string `json:"label"`
+	ToolClass    string `json:"tool_class"`
+	MatchKind    string `json:"match_kind"`
+	Pattern      string `json:"pattern"`
+	ResolvedPath string `json:"resolved_path,omitempty"`
+	Signature    string `json:"signature"`
+	Label        string `json:"label"`
 }
 
 type workerEvalCtx struct {
@@ -193,8 +196,11 @@ func IsHardBlockedFromRule(in WorkerPermissionInput) (bool, string) {
 			return true, "read tool has no path arguments"
 		}
 		for _, p := range paths {
+			if v, blocked := evaluateDeviceOrNonRegularPath(p, ec.home, ec.cwd); blocked {
+				return true, v.Reason
+			}
 			if hit, label := ec.hitsProtected(p, true); hit {
-				return true, fmt.Sprintf("protected path %s is hard-blocked from permission rules", label)
+				return true, SanitizeTerminalText(fmt.Sprintf("protected path %s is hard-blocked from permission rules", label))
 			}
 		}
 		return false, ""
@@ -205,14 +211,17 @@ func IsHardBlockedFromRule(in WorkerPermissionInput) (bool, string) {
 			return true, "write tool has no path arguments"
 		}
 		for _, p := range paths {
+			if v, blocked := evaluateDeviceOrNonRegularPath(p, ec.home, ec.cwd); blocked {
+				return true, v.Reason
+			}
 			if ec.isWorkerGuardFile(p) {
 				return true, "guard hook files cannot be modified"
 			}
 			if hit, label := ec.hitsProtected(p, false); hit {
-				return true, fmt.Sprintf("protected path %s is hard-blocked from permission rules", label)
+				return true, SanitizeTerminalText(fmt.Sprintf("protected path %s is hard-blocked from permission rules", label))
 			}
 			if ec.isSystemCriticalWrite(p) {
-				return true, fmt.Sprintf("system critical path %q is hard-blocked from permission rules", p)
+				return true, SanitizeTerminalText(fmt.Sprintf("system critical path %q is hard-blocked from permission rules", p))
 			}
 		}
 		return false, ""
@@ -418,11 +427,12 @@ func BuildPermissionRuleSignature(in WorkerPermissionInput) (RuleSignature, bool
 			pat := resolved[0]
 			sig := fmt.Sprintf("%s:%s:%s", ec.toolClass, MatchKindExactPath, pat)
 			return RuleSignature{
-				ToolClass: ec.toolClass,
-				MatchKind: MatchKindExactPath,
-				Pattern:   pat,
-				Signature: sig,
-				Label:     fmt.Sprintf("%s %s", ec.toolClass, filepath.Base(pat)),
+				ToolClass:    ec.toolClass,
+				MatchKind:    MatchKindExactPath,
+				Pattern:      pat,
+				ResolvedPath: pat,
+				Signature:    sig,
+				Label:        SanitizeApprovalTitle(fmt.Sprintf("%s %s", ec.toolClass, filepath.Base(pat))),
 			}, true, ""
 		}
 
@@ -449,11 +459,12 @@ func BuildPermissionRuleSignature(in WorkerPermissionInput) (RuleSignature, bool
 			label = fmt.Sprintf("%s %s/*%s", ec.toolClass, labelDir, ext)
 		}
 		return RuleSignature{
-			ToolClass: ec.toolClass,
-			MatchKind: MatchKindPathPrefix,
-			Pattern:   pat,
-			Signature: sig,
-			Label:     label,
+			ToolClass:    ec.toolClass,
+			MatchKind:    MatchKindPathPrefix,
+			Pattern:      pat,
+			ResolvedPath: cleanDir,
+			Signature:    sig,
+			Label:        SanitizeApprovalTitle(label),
 		}, true, ""
 
 	case ToolClassCommand:
@@ -492,7 +503,7 @@ func BuildPermissionRuleSignature(in WorkerPermissionInput) (RuleSignature, bool
 			MatchKind: MatchKindCmdSegment,
 			Pattern:   pat,
 			Signature: sig,
-			Label:     fmt.Sprintf("run %s", strings.Join(segKeys, " + ")),
+			Label:     SanitizeApprovalTitle(fmt.Sprintf("run %s", strings.Join(segKeys, " + "))),
 		}, true, ""
 	}
 
@@ -757,12 +768,42 @@ func (ec workerEvalCtx) makeSafeReadFunc(rules []PermissionRule) func(string) bo
 	}
 }
 
+func isLeafSymlink(raw, home, cwd string) bool {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
+		return false
+	}
+	if rel, ok := stripHomeVarPrefix(p); ok {
+		if home == "" {
+			return false
+		}
+		p = filepath.Join(home, rel)
+	} else if !filepath.IsAbs(p) {
+		if cwd == "" {
+			return false
+		}
+		p = filepath.Join(cwd, p)
+	}
+	info, err := os.Lstat(filepath.Clean(p))
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSymlink != 0
+}
+
 func matchPathRules(target, wantToolClass string, ec workerEvalCtx, rules []PermissionRule) (string, bool) {
+	if _, blocked := evaluateDeviceOrNonRegularPath(target, ec.home, ec.cwd); blocked {
+		return "", false
+	}
+	// Symlink TOCTOU defense: never reuse a write/edit permission rule through a leaf symlink.
+	if wantToolClass == ToolClassWrite && isLeafSymlink(target, ec.home, ec.cwd) {
+		return "", false
+	}
 	resolved := resolveCandidatePath(target, ec.home, ec.cwd)
 	if resolved == "" {
 		return "", false
 	}
-	// Never allow symlink escape into protected roots even if a rule matched the symlink path.
+	// Never allow symlink escape into protected roots or sensitive files even if a rule matched the symlink path.
 	if hit, _ := ec.hitsProtected(resolved, wantToolClass == ToolClassRead); hit {
 		return "", false
 	}
@@ -775,14 +816,20 @@ func matchPathRules(target, wantToolClass string, ec workerEvalCtx, rules []Perm
 		if pat == "" {
 			continue
 		}
+		recordedReal := cleanPath(strings.TrimSpace(r.ResolvedPath))
 		switch kind {
 		case MatchKindExactPath:
 			rPat := resolveCandidatePath(pat, ec.home, "")
-			if rPat != "" && resolved == rPat {
-				return ruleRefID(r), true
+			if rPat == "" || resolved != rPat {
+				continue
 			}
+			// Re-verify against recorded canonical realpath to block symlink swaps.
+			if recordedReal != "" && (rPat != recordedReal || resolved != recordedReal) {
+				continue
+			}
+			return ruleRefID(r), true
 		case MatchKindPathPrefix:
-			if matchPathPrefixPattern(resolved, pat, ec.home) {
+			if matchPathPrefixPatternWithResolved(resolved, pat, recordedReal, ec.home) {
 				return ruleRefID(r), true
 			}
 		}
@@ -795,6 +842,10 @@ func matchPathRules(target, wantToolClass string, ec workerEvalCtx, rules []Perm
 //   - "<dir>/" (any file inside <dir>, rejecting overly broad directories)
 //   - "<dir>/*.ext" (any file directly or nested under <dir> with extension ".ext")
 func matchPathPrefixPattern(resolved, rawPattern, home string) bool {
+	return matchPathPrefixPatternWithResolved(resolved, rawPattern, "", home)
+}
+
+func matchPathPrefixPatternWithResolved(resolved, rawPattern, recordedResolvedDir, home string) bool {
 	pat := strings.TrimSpace(rawPattern)
 	if pat == "" {
 		return false
@@ -810,6 +861,11 @@ func matchPathPrefixPattern(resolved, rawPattern, home string) bool {
 
 	resolvedDir := resolveCandidatePath(dirPart, home, "")
 	if resolvedDir == "" || isOverlyBroadRuleDir(resolvedDir, home) {
+		return false
+	}
+	// Symlink TOCTOU check: if the approved directory's realpath was recorded at
+	// rule creation time, reject if the directory was swapped to a different realpath.
+	if recordedResolvedDir != "" && resolvedDir != cleanPath(recordedResolvedDir) {
 		return false
 	}
 	if !isWithinDir(resolved, resolvedDir) || resolved == resolvedDir {

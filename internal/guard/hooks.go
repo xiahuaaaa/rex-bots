@@ -161,7 +161,7 @@ func writeClaudeHookOutput(w io.Writer, verdict Verdict) error {
 		HookSpecificOutput: claudeHookSpecificOutput{
 			HookEventName:            "PreToolUse",
 			PermissionDecision:       permDecision,
-			PermissionDecisionReason: verdict.Reason,
+			PermissionDecisionReason: SanitizeTerminalText(verdict.Reason),
 		},
 	}
 	data, err := json.Marshal(out)
@@ -290,6 +290,7 @@ func writeHookOutput(w io.Writer, out HookOutput) error {
 	if out.Decision == "" {
 		out.Decision = DecisionForceAsk
 	}
+	out.Reason = SanitizeTerminalText(out.Reason)
 	data, err := json.Marshal(out)
 	if err != nil {
 		return err
@@ -472,11 +473,32 @@ exit 0
 `, shellQuote(cfg.WorktreeRoot), shellQuote(cfg.RexBotsHome), readOnlyFlag, shellQuote(workerGuardPython))
 }
 
-const workerGuardPython = `import json, os, re, sys
+const workerGuardPython = `import json, os, re, stat, sys
 from urllib.parse import urlparse
 
+_OSC7_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?')
+_OSC8_RE = re.compile(r'\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?')
+_APC7_RE = re.compile(r'\x1b[_P^X][^\x07\x1b]*(?:\x07|\x1b\\)?')
+_APC8_RE = re.compile(r'[\x9f\x90\x9e\x98][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?')
+_CSI7_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+_CSI8_RE = re.compile(r'\x9b[0-?]*[ -/]*[@-~]')
+_ESC2_RE = re.compile(r'\x1b[@-Z\\\-_]')
+_CTRL_BIDI_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
+
+def sanitize_terminal_text(s):
+    if not s:
+        return ""
+    s = _OSC7_RE.sub("", s)
+    s = _OSC8_RE.sub("", s)
+    s = _APC7_RE.sub("", s)
+    s = _APC8_RE.sub("", s)
+    s = _CSI7_RE.sub("", s)
+    s = _CSI8_RE.sub("", s)
+    s = _ESC2_RE.sub("", s)
+    return _CTRL_BIDI_RE.sub("", s)
+
 def emit(decision, reason):
-    sys.stdout.write(json.dumps({"decision": decision, "reason": reason}) + "\n")
+    sys.stdout.write(json.dumps({"decision": decision, "reason": sanitize_terminal_text(reason)}) + "\n")
     sys.exit(0)
 
 try:
@@ -588,10 +610,87 @@ def is_worker_readable_allowlisted(p):
                     return True
     return False
 
+blocking_device_paths = {
+    "/dev/zero", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/full",
+    "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd/0", "/dev/fd/1", "/dev/fd/2",
+}
+safe_env_examples = {
+    ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults",
+}
+
+def check_blocking_device_or_non_regular(p):
+    if not p:
+        return None
+    raw = p.strip()
+    if not raw or raw == "/dev/null":
+        return None
+    rp = resolve_p(raw)
+    for cand in (raw, rp):
+        if not cand:
+            continue
+        norm = os.path.normpath(cand).replace("\\", "/")
+        if norm == "/dev/null":
+            continue
+        if norm in blocking_device_paths:
+            return f"access to blocking/infinite device path {norm} is forbidden"
+        if norm.startswith("/proc/"):
+            parts = norm[len("/proc/"):].split("/")
+            if len(parts) == 3 and parts[0] and parts[1] == "fd" and parts[2] in ("0", "1", "2"):
+                return f"access to blocking/infinite device path {norm} is forbidden"
+    if rp and os.path.normpath(rp) != "/dev/null":
+        try:
+            st = os.stat(rp)
+        except OSError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            m = st.st_mode
+            if stat.S_ISFIFO(m):
+                return f"access to non-regular file (named pipe (FIFO)) {raw!r} is forbidden"
+            if stat.S_ISSOCK(m):
+                return f"access to non-regular file (Unix domain socket) {raw!r} is forbidden"
+            if stat.S_ISBLK(m) or stat.S_ISCHR(m):
+                return f"access to non-regular file (device file) {raw!r} is forbidden"
+    return None
+
+def match_sensitive_path(raw, rp):
+    for cand in (rp, raw):
+        if not cand or cand.startswith(("http://", "https://")):
+            continue
+        norm = os.path.normpath(cand.strip()).replace("\\", "/")
+        if not norm or norm in (".", "/"):
+            continue
+        parts = [seg for seg in norm.split("/") if seg]
+        if not parts:
+            continue
+        for seg in parts:
+            low = seg.lower()
+            if low == ".ssh":
+                return "**/.ssh/**"
+            if low == ".kube":
+                return "**/.kube/**"
+        base = parts[-1].lower()
+        if base == ".env":
+            return "**/.env"
+        if base == ".npmrc":
+            return "**/.npmrc"
+        if base == "id_rsa":
+            return "**/id_rsa"
+        if base == "id_ed25519":
+            return "**/id_ed25519"
+        if base.startswith(".env.") and len(base) > 5 and base not in safe_env_examples:
+            return "**/.env.*"
+        for ext in (".key", ".pem", ".p12", ".pfx"):
+            if base.endswith(ext) and len(base) > len(ext):
+                return "**/*" + ext
+    return None
+
 def hits_protected(p):
     if not p:
         return None
     rp = resolve_p(p)
+    sens = match_sensitive_path(p, rp)
+    if sens:
+        return sens
     if worktree and within(rp, worktree):
         return None
     if session_brain and within(rp, session_brain):
@@ -844,6 +943,9 @@ def eval_command(cmd):
 
     for toks, redirs in parse_segments(cmd):
         for r in redirs:
+            dev_err = check_blocking_device_or_non_regular(r)
+            if dev_err:
+                consider("deny", dev_err)
             if is_guard_file(r):
                 consider("deny", "worker cannot modify its own PreToolUse guard files")
             hit = hits_protected(r)
@@ -855,6 +957,9 @@ def eval_command(cmd):
             continue
         for t in toks:
             for c in token_path_cands(t):
+                dev_err = check_blocking_device_or_non_regular(c)
+                if dev_err:
+                    consider("deny", dev_err)
                 hit = hits_protected(c)
                 if hit:
                     consider("force_ask", f"command accesses protected path {hit}")
@@ -1075,6 +1180,9 @@ if tool in write_tools:
     if readonly:
         emit("deny", "readonly worker cannot modify files")
     for p in paths:
+        dev_err = check_blocking_device_or_non_regular(p)
+        if dev_err:
+            emit("deny", dev_err)
         hit = hits_protected(p)
         if hit:
             emit("force_ask", f"access to protected path {hit} requires confirmation")
@@ -1086,6 +1194,9 @@ if tool in write_tools:
 
 if tool in read_tools:
     for p in paths:
+        dev_err = check_blocking_device_or_non_regular(p)
+        if dev_err:
+            emit("deny", dev_err)
         if is_worker_readable_allowlisted(p):
             continue
         hit = hits_protected(p)
@@ -1094,6 +1205,9 @@ if tool in read_tools:
     emit("allow", "worker file read allowed")
 
 for p in paths:
+    dev_err = check_blocking_device_or_non_regular(p)
+    if dev_err:
+        emit("deny", dev_err)
     hit = hits_protected(p)
     if hit:
         emit("force_ask", f"access to protected path {hit} requires confirmation")
@@ -1141,10 +1255,31 @@ exit 0
 `, shellQuote(cfg.ChiefHome), shellQuote(cfg.SpacesDir), shellQuote(cfg.RexBotsHome), shellQuote(chiefGuardPython))
 }
 
-const chiefGuardPython = `import json, os, re, shlex, sys, tempfile
+const chiefGuardPython = `import json, os, re, shlex, stat, sys, tempfile
+
+_OSC7_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?')
+_OSC8_RE = re.compile(r'\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?')
+_APC7_RE = re.compile(r'\x1b[_P^X][^\x07\x1b]*(?:\x07|\x1b\\)?')
+_APC8_RE = re.compile(r'[\x9f\x90\x9e\x98][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?')
+_CSI7_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+_CSI8_RE = re.compile(r'\x9b[0-?]*[ -/]*[@-~]')
+_ESC2_RE = re.compile(r'\x1b[@-Z\\\-_]')
+_CTRL_BIDI_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]')
+
+def sanitize_terminal_text(s):
+    if not s:
+        return ""
+    s = _OSC7_RE.sub("", s)
+    s = _OSC8_RE.sub("", s)
+    s = _APC7_RE.sub("", s)
+    s = _APC8_RE.sub("", s)
+    s = _CSI7_RE.sub("", s)
+    s = _CSI8_RE.sub("", s)
+    s = _ESC2_RE.sub("", s)
+    return _CTRL_BIDI_RE.sub("", s)
 
 def emit(decision, reason):
-    sys.stdout.write(json.dumps({"decision": decision, "reason": reason}) + "\n")
+    sys.stdout.write(json.dumps({"decision": decision, "reason": sanitize_terminal_text(reason)}) + "\n")
     sys.exit(0)
 
 try:
@@ -1242,10 +1377,87 @@ def is_space_context(rp):
     parts = rel.split(os.sep)
     return len(parts) == 2 and parts[1] == "context.md"
 
+blocking_device_paths = {
+    "/dev/zero", "/dev/random", "/dev/urandom", "/dev/tty", "/dev/full",
+    "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd/0", "/dev/fd/1", "/dev/fd/2",
+}
+safe_env_examples = {
+    ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.defaults",
+}
+
+def check_blocking_device_or_non_regular(p):
+    if not p:
+        return None
+    raw = p.strip()
+    if not raw or raw == "/dev/null":
+        return None
+    rp = resolve_p(raw)
+    for cand in (raw, rp):
+        if not cand:
+            continue
+        norm = os.path.normpath(cand).replace("\\", "/")
+        if norm == "/dev/null":
+            continue
+        if norm in blocking_device_paths:
+            return f"access to blocking/infinite device path {norm} is forbidden"
+        if norm.startswith("/proc/"):
+            parts = norm[len("/proc/"):].split("/")
+            if len(parts) == 3 and parts[0] and parts[1] == "fd" and parts[2] in ("0", "1", "2"):
+                return f"access to blocking/infinite device path {norm} is forbidden"
+    if rp and os.path.normpath(rp) != "/dev/null":
+        try:
+            st = os.stat(rp)
+        except OSError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            m = st.st_mode
+            if stat.S_ISFIFO(m):
+                return f"access to non-regular file (named pipe (FIFO)) {raw!r} is forbidden"
+            if stat.S_ISSOCK(m):
+                return f"access to non-regular file (Unix domain socket) {raw!r} is forbidden"
+            if stat.S_ISBLK(m) or stat.S_ISCHR(m):
+                return f"access to non-regular file (device file) {raw!r} is forbidden"
+    return None
+
+def match_sensitive_path(raw, rp):
+    for cand in (rp, raw):
+        if not cand or cand.startswith(("http://", "https://")):
+            continue
+        norm = os.path.normpath(cand.strip()).replace("\\", "/")
+        if not norm or norm in (".", "/"):
+            continue
+        parts = [seg for seg in norm.split("/") if seg]
+        if not parts:
+            continue
+        for seg in parts:
+            low = seg.lower()
+            if low == ".ssh":
+                return "**/.ssh/**"
+            if low == ".kube":
+                return "**/.kube/**"
+        base = parts[-1].lower()
+        if base == ".env":
+            return "**/.env"
+        if base == ".npmrc":
+            return "**/.npmrc"
+        if base == "id_rsa":
+            return "**/id_rsa"
+        if base == "id_ed25519":
+            return "**/id_ed25519"
+        if base.startswith(".env.") and len(base) > 5 and base not in safe_env_examples:
+            return "**/.env.*"
+        for ext in (".key", ".pem", ".p12", ".pfx"):
+            if base.endswith(ext) and len(base) > len(ext):
+                return "**/*" + ext
+    return None
+
 def hits_protected(p):
     if not p:
         return None
     rp = resolve_p(p)
+    sens = match_sensitive_path(p, rp)
+    if sens:
+        return sens
     if (chief_home and within(rp, chief_home)) or (spaces_dir and within(rp, spaces_dir)):
         return None
     for root in protected_roots:
@@ -1308,6 +1520,9 @@ if tool in ("run_command", "bash", "shell"):
     except Exception:
         toks = cmd.split()
     for t in toks:
+        dev_err = check_blocking_device_or_non_regular(t)
+        if dev_err:
+            emit("deny", dev_err)
         hit = hits_protected(t)
         if hit:
             emit("force_ask", f"command accesses protected path {hit}")
@@ -1320,6 +1535,9 @@ if tool in write_tools:
     if not paths:
         emit("deny", "Chief must delegate repo edits to a worktree worker")
     for p in paths:
+        dev_err = check_blocking_device_or_non_regular(p)
+        if dev_err:
+            emit("deny", dev_err)
         if is_guard_file(p):
             emit("deny", "chief cannot modify its own PreToolUse guard files")
         rp = resolve_p(p)
@@ -1328,6 +1546,9 @@ if tool in write_tools:
     emit("allow", "chief write within allowed paths")
 
 for p in paths:
+    dev_err = check_blocking_device_or_non_regular(p)
+    if dev_err:
+        emit("deny", dev_err)
     hit = hits_protected(p)
     if hit:
         emit("force_ask", f"access to protected path {hit} requires confirmation")

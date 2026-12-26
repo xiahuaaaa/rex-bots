@@ -21,12 +21,18 @@ const (
 	IdleNudgeEnvKey   = "AGY_CLI_BACKGROUND_TASK_IDLE_NUDGE_SECONDS"
 	IdleNudgeEnvValue = "31536000"
 
-	defaultBinary        = "agy"
-	defaultClientName    = "rex-bots"
-	defaultClientVersion = "0.1.0"
-	defaultCloseTimeout = 5 * time.Second
-	defaultWaitTimeout  = 3 * time.Second
-	stderrRingLimit     = 32 * 1024
+	defaultBinary             = "agy"
+	defaultClientName         = "rex-bots"
+	defaultClientVersion      = "0.1.0"
+	defaultCloseTimeout       = 5 * time.Second
+	defaultWaitTimeout        = 3 * time.Second
+	defaultReadDrainTimeout   = 350 * time.Millisecond
+	defaultFirstEventTimeout  = 90 * time.Second
+	defaultIdleTimeout        = 120 * time.Second
+	defaultSleepJumpThreshold = 30 * time.Second
+	defaultSleepResumeWindow  = 15 * time.Second
+	defaultWatchdogTick       = 1 * time.Second
+	stderrRingLimit           = 32 * 1024
 
 	maxTokensContinuations  = 1
 	maxTokensContinuePrompt = "Continue from where you stopped without repeating previous output."
@@ -38,12 +44,20 @@ type CommandFactory func(ctx context.Context, binary string, args []string) *exe
 
 // AdapterConfig configures AgyAcpAdapter.
 type AdapterConfig struct {
-	Binary         string
-	ClientName     string
-	ClientVersion  string
-	CloseTimeout   time.Duration
-	WaitTimeout    time.Duration
-	CommandFactory CommandFactory
+	Binary             string
+	ClientName         string
+	ClientVersion      string
+	CloseTimeout       time.Duration
+	WaitTimeout        time.Duration
+	ReadDrainTimeout   time.Duration
+	FirstEventTimeout  time.Duration
+	IdleTimeout        time.Duration
+	SleepJumpThreshold time.Duration
+	SleepResumeWindow  time.Duration
+	WatchdogTick       time.Duration
+	NowFunc            func() time.Time
+	WallNowFunc        func() time.Time
+	CommandFactory     CommandFactory
 }
 
 // AgyAcpAdapter implements harness.HarnessAdapter over `agy acp --stdio`.
@@ -67,6 +81,30 @@ func NewAdapter(cfg AdapterConfig) *AgyAcpAdapter {
 	}
 	if cfg.WaitTimeout <= 0 {
 		cfg.WaitTimeout = defaultWaitTimeout
+	}
+	if cfg.ReadDrainTimeout <= 0 {
+		cfg.ReadDrainTimeout = defaultReadDrainTimeout
+	}
+	if cfg.FirstEventTimeout <= 0 {
+		cfg.FirstEventTimeout = defaultFirstEventTimeout
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
+	}
+	if cfg.SleepJumpThreshold <= 0 {
+		cfg.SleepJumpThreshold = defaultSleepJumpThreshold
+	}
+	if cfg.SleepResumeWindow <= 0 {
+		cfg.SleepResumeWindow = defaultSleepResumeWindow
+	}
+	if cfg.WatchdogTick <= 0 {
+		cfg.WatchdogTick = defaultWatchdogTick
+	}
+	if cfg.NowFunc == nil {
+		cfg.NowFunc = time.Now
+	}
+	if cfg.WallNowFunc == nil {
+		cfg.WallNowFunc = func() time.Time { return time.Now().Round(0) }
 	}
 	return &AgyAcpAdapter{cfg: cfg}
 }
@@ -193,6 +231,7 @@ func (a *AgyAcpAdapter) StartSession(
 	}
 	cmd.Dir = spec.CWD
 	cmd.Env = buildProcessEnv(os.Environ(), spec.Env)
+	configureProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -213,17 +252,19 @@ func (a *AgyAcpAdapter) StartSession(
 
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	s := &agySession{
-		adapter:       a,
-		cmd:           cmd,
-		stdin:         stdin,
-		stderr:        stderrBuf,
-		onPerm:        onPerm,
-		onUpdate:      onUpdate,
-		sessionCtx:    sessionCtx,
-		sessionCancel: sessionCancel,
-		waitDone:      make(chan struct{}),
-		updates:       newUpdateQueue(onUpdate),
+		adapter:         a,
+		cmd:             cmd,
+		stdin:           stdin,
+		stdout:          stdout,
+		stderr:          stderrBuf,
+		onPerm:          onPerm,
+		onUpdate:        onUpdate,
+		sessionCtx:      sessionCtx,
+		sessionCancel:   sessionCancel,
+		waitDone:        make(chan struct{}),
+		activeToolCalls: make(map[string]struct{}),
 	}
+	s.updates = newUpdateQueue(onUpdate, s.isTurnEpochActive)
 
 	go func() {
 		defer close(s.waitDone)
@@ -244,6 +285,7 @@ type agySession struct {
 	adapter       *AgyAcpAdapter
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
+	stdout        io.Closer
 	stderr        *ringBuffer
 	rpc           *rpcConn
 	onPerm        harness.PermissionHandler
@@ -259,6 +301,14 @@ type agySession struct {
 	prompting   bool
 	turnTextMu  sync.Mutex
 	turnTextBuf strings.Builder
+
+	// Turn-epoch fence and watchdog state (all guarded by turnMu).
+	turnMu           sync.Mutex
+	turnEpoch        uint64
+	turnActive       bool
+	activeToolCalls  map[string]struct{}
+	pendingPermCount int
+	turnWatchdog     *streamWatchdog
 
 	permWG sync.WaitGroup
 
@@ -515,6 +565,47 @@ func (s *agySession) Prompt(ctx context.Context, text string) (harness.TurnResul
 	return res, nil
 }
 
+func (s *agySession) beginTurnEpoch(wd *streamWatchdog) uint64 {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	s.turnEpoch++
+	s.turnActive = true
+	s.activeToolCalls = make(map[string]struct{})
+	s.turnWatchdog = wd
+	return s.turnEpoch
+}
+
+func (s *agySession) endTurnEpoch(epoch uint64) {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	if s.turnActive && s.turnEpoch == epoch {
+		s.turnActive = false
+		s.turnEpoch++
+		s.activeToolCalls = make(map[string]struct{})
+		s.turnWatchdog = nil
+	}
+}
+
+// fenceTurnEpoch forcefully closes and increments the active turn epoch so any
+// late-arriving notifications from the cancelled or force-released turn are
+// deterministically dropped.
+func (s *agySession) fenceTurnEpoch() {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	if s.turnActive {
+		s.turnActive = false
+		s.turnEpoch++
+		s.activeToolCalls = make(map[string]struct{})
+		s.turnWatchdog = nil
+	}
+}
+
+func (s *agySession) isTurnEpochActive(epoch uint64) bool {
+	s.turnMu.Lock()
+	defer s.turnMu.Unlock()
+	return s.turnActive && s.turnEpoch == epoch
+}
+
 func (s *agySession) promptOnce(ctx context.Context, text string) (harness.TurnResult, error) {
 	req := sessionPromptParams{
 		SessionID: s.sessionID,
@@ -523,13 +614,64 @@ func (s *agySession) promptOnce(ctx context.Context, text string) (harness.TurnR
 		},
 	}
 
+	callCtx, callCancel := context.WithCancel(ctx)
+	defer callCancel()
+
+	wd := newStreamWatchdog(s.adapter.cfg, func() bool {
+		s.turnMu.Lock()
+		defer s.turnMu.Unlock()
+		return len(s.activeToolCalls) > 0 || s.pendingPermCount > 0
+	}, func() {
+		// Fence epoch before cancelling RPC so no late notifications slip through.
+		s.fenceTurnEpoch()
+		callCancel()
+	})
+
+	epoch := s.beginTurnEpoch(wd)
+	defer func() {
+		wd.Stop()
+		s.endTurnEpoch(epoch)
+	}()
+	wd.Start()
+
 	var rawRes json.RawMessage
-	callErr := s.rpc.Call(ctx, "session/prompt", req, &rawRes)
+	callErr := s.rpc.Call(callCtx, "session/prompt", req, &rawRes)
+	wd.Stop()
+
 	if callErr != nil {
-		if ctx.Err() != nil && !s.isClosed() {
-			// Best-effort cancellation notification when caller context cancels mid-turn.
-			_ = s.Cancel(context.Background())
+		// Force-release the turn epoch immediately on any error/timeout/cancellation.
+		s.fenceTurnEpoch()
+
+		// Distinguish watchdog stream timeout from caller ctx.Done() cancellation.
+		if wdErr := wd.TriggeredErr(); wdErr != nil {
+			if !s.isClosed() {
+				_ = s.Cancel(context.Background())
+			}
+			return harness.TurnResult{}, s.annotateErr(wdErr)
 		}
+
+		if ctx.Err() != nil {
+			if !s.isClosed() {
+				// Best-effort cancellation notification when caller context cancels mid-turn.
+				_ = s.Cancel(context.Background())
+			}
+			kind := harness.Cancelled
+			phase := "caller_cancel"
+			msg := "prompt cancelled by caller context"
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				kind = harness.StreamTimeout
+				phase = "caller_deadline"
+				msg = "prompt exceeded caller context deadline"
+			}
+			return harness.TurnResult{}, s.annotateErr(&harness.HarnessError{
+				Kind:      kind,
+				Phase:     phase,
+				Message:   msg,
+				Retryable: kind == harness.StreamTimeout,
+				Err:       fmt.Errorf("agyacp: session/prompt: %w", callErr),
+			})
+		}
+
 		return harness.TurnResult{}, s.annotateErr(fmt.Errorf("agyacp: session/prompt: %w", callErr))
 	}
 
@@ -594,6 +736,9 @@ func (s *agySession) Cancel(ctx context.Context) error {
 	if s.isClosed() {
 		return harness.ErrSessionClosed
 	}
+	// Fence the current turn epoch immediately so late notifications arriving
+	// after Cancel / Step-in / Rework are deterministically dropped.
+	s.fenceTurnEpoch()
 	if s.sessionID == "" {
 		return nil
 	}
@@ -611,6 +756,9 @@ func (s *agySession) Close(ctx context.Context) error {
 		s.closedMu.Lock()
 		s.closed = true
 		s.closedMu.Unlock()
+
+		// Fence any active turn epoch immediately so late notifications cannot leak during shutdown.
+		s.fenceTurnEpoch()
 
 		// Step 1: Cancel any pending permission handlers first so they reply
 		// {"outcome":{"outcome":"cancelled"}} immediately instead of stalling session/close
@@ -639,26 +787,41 @@ func (s *agySession) Close(ctx context.Context) error {
 				}
 			}
 			cancel()
+			// Stop accepting new RPC requests and fail any remaining waiters.
+			s.rpc.close(harness.ErrSessionClosed)
 		}
 
-		// Step 3: Close stdin to signal EOF to subprocess, wait briefly, then kill if stuck.
+		// Step 3: Close stdin to signal EOF to subprocess, wait briefly, then kill
+		// the full process group (-pgid) if stuck.
 		if s.stdin != nil {
 			_ = s.stdin.Close()
 		}
 		select {
 		case <-s.waitDone:
 		case <-time.After(s.adapter.cfg.WaitTimeout):
-			if s.cmd != nil && s.cmd.Process != nil {
-				_ = s.cmd.Process.Kill()
+			terminateProcessGroup(s.cmd)
+			select {
+			case <-s.waitDone:
+			case <-time.After(s.adapter.cfg.ReadDrainTimeout):
 			}
-			<-s.waitDone
 		}
 
-		// Step 4: Drain reader, permission goroutines, and update dispatcher.
+		// Step 4: Bounded reader drain so grandchild processes inheriting stdout fd
+		// can never hang Close(). If drain times out, terminate the full process
+		// group (-pgid) and close stdout to unblock readLoop.
 		if s.rpc != nil {
-			s.rpc.waitReadDone()
+			if !s.rpc.waitReadDoneTimeout(s.adapter.cfg.ReadDrainTimeout) {
+				terminateProcessGroup(s.cmd)
+				if s.stdout != nil {
+					_ = s.stdout.Close()
+				}
+				_ = s.rpc.waitReadDoneTimeout(100 * time.Millisecond)
+			}
 		}
-		<-permDone
+		select {
+		case <-permDone:
+		case <-time.After(250 * time.Millisecond):
+		}
 		if s.updates != nil {
 			s.updates.Close()
 		}
@@ -692,6 +855,25 @@ type permissionOutcome struct {
 }
 
 func (s *agySession) handlePermissionRequest(rawID json.RawMessage, params json.RawMessage) {
+	s.turnMu.Lock()
+	s.pendingPermCount++
+	wd := s.turnWatchdog
+	s.turnMu.Unlock()
+	if wd != nil {
+		wd.RecordEvent()
+	}
+	defer func() {
+		s.turnMu.Lock()
+		if s.pendingPermCount > 0 {
+			s.pendingPermCount--
+		}
+		wdAfter := s.turnWatchdog
+		s.turnMu.Unlock()
+		if wdAfter != nil {
+			wdAfter.RecordEvent()
+		}
+	}()
+
 	req, err := parsePermissionRequest(rawID, s.sessionID, params)
 	if err != nil {
 		_ = s.rpc.Respond(rawID, permissionResponse{
@@ -805,12 +987,51 @@ func (s *agySession) handleNotification(method string, params json.RawMessage) {
 	if !ok {
 		return
 	}
+
+	s.turnMu.Lock()
+	if !s.turnActive {
+		s.turnMu.Unlock()
+		return
+	}
+	epoch := s.turnEpoch
+	wd := s.turnWatchdog
+	if (ev.Type == "tool_call" || ev.Type == "tool_call_update") && ev.ToolCall != nil {
+		tcID := strings.TrimSpace(ev.ToolCall.ToolCallID)
+		if tcID == "" {
+			tcID = strings.TrimSpace(ev.ToolCall.Name)
+		}
+		if tcID != "" {
+			if isTerminalToolStatus(ev.ToolCall.Status) {
+				delete(s.activeToolCalls, tcID)
+			} else {
+				if s.activeToolCalls == nil {
+					s.activeToolCalls = make(map[string]struct{})
+				}
+				s.activeToolCalls[tcID] = struct{}{}
+			}
+		}
+	}
+	s.turnMu.Unlock()
+
+	if wd != nil {
+		wd.RecordEvent()
+	}
+
 	if ev.Type == "agent_message_chunk" && ev.Text != "" {
 		s.turnTextMu.Lock()
 		s.turnTextBuf.WriteString(ev.Text)
 		s.turnTextMu.Unlock()
 	}
-	s.updates.Push(ev)
+	s.updates.Push(ev, epoch)
+}
+
+func isTerminalToolStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "complete", "done", "failed", "error", "cancelled", "canceled", "rejected", "denied":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseSessionUpdate(defaultSessionID string, params json.RawMessage) (harness.SessionUpdate, bool) {
@@ -914,39 +1135,264 @@ func (s *agySession) annotateErr(err error) error {
 		return nil
 	}
 	stderr := strings.TrimSpace(s.stderr.String())
+	classified := harness.ClassifyError(err, stderr)
 	if stderr == "" {
-		return err
+		return classified
 	}
-	return fmt.Errorf("%w (stderr: %s)", err, stderr)
+	if strings.Contains(classified.Error(), stderr) {
+		return classified
+	}
+	return &harness.HarnessError{
+		Kind:      classified.Kind,
+		Phase:     classified.Phase,
+		Message:   fmt.Sprintf("%s (stderr: %s)", classified.Message, stderr),
+		Retryable: classified.Retryable,
+		Err:       classified.Err,
+	}
+}
+
+// streamWatchdog monitors an active ACP turn across three phases:
+//  1. first_event: bounded wait until the first stream event arrives.
+//  2. idle: bounded inter-event idle timeout after streaming has begun.
+//  3. sleep_resume: detects wall-clock jumps indicating host sleep/wake and
+//     enforces a bounded resume window for stream activity.
+//
+// While isPaused() returns true (active tool call or pending permission),
+// timers are paused and reset upon resumption so legitimate long-running
+// commands or human approval waits are never falsely killed.
+type streamWatchdog struct {
+	firstEventTimeout  time.Duration
+	idleTimeout        time.Duration
+	sleepJumpThreshold time.Duration
+	sleepResumeWindow  time.Duration
+	tickInterval       time.Duration
+	nowFn              func() time.Time
+	wallNowFn          func() time.Time
+	isPaused           func() bool
+	onTrigger          func()
+
+	mu                  sync.Mutex
+	startedAt           time.Time
+	lastEventAt         time.Time
+	lastWallAt          time.Time
+	hasEvent            bool
+	wasPaused           bool
+	sleepResumeArmed    bool
+	sleepResumeDeadline time.Time
+	triggeredErr        *harness.HarnessError
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+func newStreamWatchdog(cfg AdapterConfig, isPaused func() bool, onTrigger func()) *streamWatchdog {
+	nowFn := cfg.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	wallNowFn := cfg.WallNowFunc
+	if wallNowFn == nil {
+		wallNowFn = func() time.Time { return time.Now().Round(0) }
+	}
+	now := nowFn()
+	wallNow := wallNowFn()
+	return &streamWatchdog{
+		firstEventTimeout:  cfg.FirstEventTimeout,
+		idleTimeout:        cfg.IdleTimeout,
+		sleepJumpThreshold: cfg.SleepJumpThreshold,
+		sleepResumeWindow:  cfg.SleepResumeWindow,
+		tickInterval:       cfg.WatchdogTick,
+		nowFn:              nowFn,
+		wallNowFn:          wallNowFn,
+		isPaused:           isPaused,
+		onTrigger:          onTrigger,
+		startedAt:          now,
+		lastEventAt:        now,
+		lastWallAt:         wallNow,
+		stopCh:             make(chan struct{}),
+		doneCh:             make(chan struct{}),
+	}
+}
+
+func (w *streamWatchdog) Start() {
+	go w.loop()
+}
+
+func (w *streamWatchdog) Stop() {
+	w.stopOnce.Do(func() {
+		close(w.stopCh)
+	})
+	<-w.doneCh
+}
+
+func (w *streamWatchdog) RecordEvent() {
+	now := w.nowFn()
+	wallNow := w.wallNowFn()
+	w.mu.Lock()
+	w.hasEvent = true
+	w.lastEventAt = now
+	w.lastWallAt = wallNow
+	w.sleepResumeArmed = false
+	w.sleepResumeDeadline = time.Time{}
+	w.mu.Unlock()
+}
+
+func (w *streamWatchdog) TriggeredErr() *harness.HarnessError {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.triggeredErr
+}
+
+func (w *streamWatchdog) loop() {
+	defer close(w.doneCh)
+	tick := w.tickInterval
+	if tick <= 0 {
+		tick = defaultWatchdogTick
+	}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			if w.checkOnce() {
+				return
+			}
+		}
+	}
+}
+
+func (w *streamWatchdog) checkOnce() bool {
+	paused := w.isPaused != nil && w.isPaused()
+	now := w.nowFn()
+	wallNow := w.wallNowFn()
+
+	w.mu.Lock()
+	if w.triggeredErr != nil {
+		w.mu.Unlock()
+		return true
+	}
+
+	if paused {
+		w.wasPaused = true
+		w.lastWallAt = wallNow
+		w.sleepResumeArmed = false
+		w.sleepResumeDeadline = time.Time{}
+		w.mu.Unlock()
+		return false
+	}
+
+	if w.wasPaused {
+		// Transitioned from paused -> active: give a fresh idle window.
+		w.wasPaused = false
+		w.hasEvent = true
+		w.lastEventAt = now
+		w.lastWallAt = wallNow
+		w.sleepResumeArmed = false
+		w.sleepResumeDeadline = time.Time{}
+		w.mu.Unlock()
+		return false
+	}
+
+	// Phase 3: Sleep/wake resume guard.
+	if w.sleepJumpThreshold > 0 && w.sleepResumeWindow > 0 {
+		wallDelta := wallNow.Sub(w.lastWallAt)
+		if wallDelta >= w.sleepJumpThreshold && !w.sleepResumeArmed {
+			w.sleepResumeArmed = true
+			w.sleepResumeDeadline = now.Add(w.sleepResumeWindow)
+		}
+		w.lastWallAt = wallNow
+		if w.sleepResumeArmed && !now.Before(w.sleepResumeDeadline) {
+			w.triggeredErr = &harness.HarnessError{
+				Kind:      harness.StreamTimeout,
+				Phase:     "sleep_resume",
+				Message:   fmt.Sprintf("stream did not resume within %s after host sleep/wake", w.sleepResumeWindow),
+				Retryable: true,
+				Err:       context.DeadlineExceeded,
+			}
+			w.mu.Unlock()
+			if w.onTrigger != nil {
+				w.onTrigger()
+			}
+			return true
+		}
+	} else {
+		w.lastWallAt = wallNow
+	}
+
+	// Phase 1: First-event timeout.
+	if !w.hasEvent {
+		if w.firstEventTimeout > 0 && now.Sub(w.startedAt) >= w.firstEventTimeout {
+			w.triggeredErr = &harness.HarnessError{
+				Kind:      harness.StreamTimeout,
+				Phase:     "first_event",
+				Message:   fmt.Sprintf("no first stream event received within %s", w.firstEventTimeout),
+				Retryable: true,
+				Err:       context.DeadlineExceeded,
+			}
+			w.mu.Unlock()
+			if w.onTrigger != nil {
+				w.onTrigger()
+			}
+			return true
+		}
+		w.mu.Unlock()
+		return false
+	}
+
+	// Phase 2: Inter-event stream idle timeout.
+	if w.idleTimeout > 0 && now.Sub(w.lastEventAt) >= w.idleTimeout {
+		w.triggeredErr = &harness.HarnessError{
+			Kind:      harness.StreamTimeout,
+			Phase:     "idle",
+			Message:   fmt.Sprintf("stream idle for %s without events", w.idleTimeout),
+			Retryable: true,
+			Err:       context.DeadlineExceeded,
+		}
+		w.mu.Unlock()
+		if w.onTrigger != nil {
+			w.onTrigger()
+		}
+		return true
+	}
+
+	w.mu.Unlock()
+	return false
 }
 
 // updateQueue delivers SessionUpdate notifications in strict FIFO order on a
 // dedicated goroutine so slow callbacks never stall the JSON-RPC read loop.
 type updateQueue struct {
-	handler harness.UpdateHandler
-	mu      sync.Mutex
-	cond    *sync.Cond
-	items   []updateItem
-	closed  bool
-	done    chan struct{}
+	handler      harness.UpdateHandler
+	isEpochValid func(uint64) bool
+	mu           sync.Mutex
+	cond         *sync.Cond
+	items        []updateItem
+	closed       bool
+	done         chan struct{}
 }
 
 type updateItem struct {
 	ev      harness.SessionUpdate
+	epoch   uint64
 	barrier chan struct{}
 }
 
-func newUpdateQueue(handler harness.UpdateHandler) *updateQueue {
+func newUpdateQueue(handler harness.UpdateHandler, isEpochValid func(uint64) bool) *updateQueue {
 	q := &updateQueue{
-		handler: handler,
-		done:    make(chan struct{}),
+		handler:      handler,
+		isEpochValid: isEpochValid,
+		done:         make(chan struct{}),
 	}
 	q.cond = sync.NewCond(&q.mu)
 	go q.loop()
 	return q
 }
 
-func (q *updateQueue) Push(ev harness.SessionUpdate) {
+func (q *updateQueue) Push(ev harness.SessionUpdate, epoch uint64) {
 	if q.handler == nil {
 		return
 	}
@@ -955,7 +1401,7 @@ func (q *updateQueue) Push(ev harness.SessionUpdate) {
 		q.mu.Unlock()
 		return
 	}
-	q.items = append(q.items, updateItem{ev: ev})
+	q.items = append(q.items, updateItem{ev: ev, epoch: epoch})
 	q.cond.Signal()
 	q.mu.Unlock()
 }
@@ -1009,6 +1455,9 @@ func (q *updateQueue) loop() {
 
 		if item.barrier != nil {
 			close(item.barrier)
+			continue
+		}
+		if item.epoch != 0 && q.isEpochValid != nil && !q.isEpochValid(item.epoch) {
 			continue
 		}
 		if q.handler != nil {
