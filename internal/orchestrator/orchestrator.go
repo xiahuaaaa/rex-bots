@@ -36,6 +36,8 @@ const (
 	DefaultAutoReviewModel   = "gemini-helium"
 	DefaultAutoReviewThought = store.ThoughtLevelLow
 	DefaultMaxAutoReworks    = 2
+	MaxReviewRetries         = 2
+	DefaultCronDriftThreshold = 5 * time.Minute
 	DefaultIdlePushWindow    = 10 * time.Minute
 
 	// DefaultWorkingStateTokens is the Bunny token budget for working_state injection.
@@ -89,6 +91,9 @@ type Config struct {
 	MaxWeight                  int // default MaxSlots * 2 (readonly=1, reviewer=1, worker=2)
 	MaxTriageAttempts          int
 	MaxAutoReworks             int
+	MaxReviewRetries           int
+	CronDriftThreshold         time.Duration
+	RetentionConfig            store.RetentionConfig
 	TriageTimeout              time.Duration
 	CoalesceWindow             time.Duration
 	DefaultWorkerModel         string
@@ -145,6 +150,9 @@ type Orchestrator struct {
 	maxWeight                  int
 	maxTriageAttempts          int
 	maxAutoReworks             int
+	maxReviewRetries           int
+	cronDriftThreshold         time.Duration
+	retentionConfig            store.RetentionConfig
 	triageTimeout              time.Duration
 	quotaLowThresholdPct       int
 	quotaCooldown              time.Duration
@@ -213,6 +221,12 @@ func New(cfg Config) (*Orchestrator, error) {
 	}
 	if cfg.MaxAutoReworks <= 0 {
 		cfg.MaxAutoReworks = DefaultMaxAutoReworks
+	}
+	if cfg.MaxReviewRetries <= 0 {
+		cfg.MaxReviewRetries = MaxReviewRetries
+	}
+	if cfg.CronDriftThreshold <= 0 {
+		cfg.CronDriftThreshold = DefaultCronDriftThreshold
 	}
 	if cfg.TriageTimeout <= 0 {
 		cfg.TriageTimeout = DefaultTriageTimeout
@@ -312,6 +326,9 @@ func New(cfg Config) (*Orchestrator, error) {
 		maxWeight:                  maxWeight,
 		maxTriageAttempts:          cfg.MaxTriageAttempts,
 		maxAutoReworks:             cfg.MaxAutoReworks,
+		maxReviewRetries:           cfg.MaxReviewRetries,
+		cronDriftThreshold:         cfg.CronDriftThreshold,
+		retentionConfig:            cfg.RetentionConfig,
 		triageTimeout:              cfg.TriageTimeout,
 		quotaLowThresholdPct:       cfg.QuotaLowThresholdPct,
 		quotaCooldown:              cfg.QuotaCooldown,
@@ -372,8 +389,10 @@ func (o *Orchestrator) backgroundLoop() {
 	defer o.wg.Done()
 	chiefTick := time.NewTicker(5 * time.Second)
 	pollTick := time.NewTicker(15 * time.Second)
+	retentionTick := time.NewTicker(DefaultRetentionInterval)
 	defer chiefTick.Stop()
 	defer pollTick.Stop()
+	defer retentionTick.Stop()
 
 	for {
 		select {
@@ -389,6 +408,8 @@ func (o *Orchestrator) backgroundLoop() {
 			_ = o.PollDueWatches(o.baseCtx)
 			_ = o.RunDueCronJobs(o.baseCtx)
 			_, _ = o.IndexWhitelistedTranscripts(o.baseCtx)
+		case <-retentionTick.C:
+			_, _ = o.RunStorageRetention(o.baseCtx)
 		}
 	}
 }

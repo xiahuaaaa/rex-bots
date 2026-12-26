@@ -253,6 +253,7 @@ func (o *Orchestrator) ItemDecide(ctx context.Context, p ipc.ItemDecideParams) (
 		}
 		updated, err = o.store.SnoozeItem(ctx, curItem.ID, expectedVer, until, store.ActorUser)
 	case "dismiss", "cancel":
+		o.stopItemDispatches(ctx, curItem.ID, strings.TrimSpace(p.ReplyText))
 		updated, err = o.store.CancelItem(ctx, curItem.ID, expectedVer, store.ActorUser, strings.TrimSpace(p.ReplyText))
 		if err == nil {
 			o.CleanupItemWorktrees(ctx, updated.ID, true)
@@ -372,17 +373,95 @@ func (o *Orchestrator) SpaceList(ctx context.Context, p ipc.SpaceListParams) (*i
 }
 
 func (o *Orchestrator) SpaceContextWrite(ctx context.Context, p ipc.SpaceContextWriteParams) (*ipc.SpaceContextWriteResult, error) {
-	// Acquire optimistic lock in SQLite first so stale writes never touch disk.
-	updated, err := o.store.BumpSpaceContextRevision(ctx, p.SpaceID, p.ExpectedRevision)
+	if strings.TrimSpace(p.SpaceID) == "" || p.ExpectedRevision < 1 {
+		return nil, fmt.Errorf("%w: valid space_id and expected_revision >= 1 required", store.ErrInvalidInput)
+	}
+
+	curSpace, err := o.store.GetSpace(ctx, p.SpaceID)
 	if err != nil {
 		return nil, err
 	}
-	absCtxPath := filepath.Join(o.paths.Home, filepath.FromSlash(updated.ContextPath))
-	if err := config.WriteFileAtomic(absCtxPath, []byte(p.Content), config.FilePerm); err != nil {
+	absCtxPath := filepath.Join(o.paths.Home, filepath.FromSlash(curSpace.ContextPath))
+
+	buildConflict := func(latest *store.Space) error {
+		raw, _ := os.ReadFile(absCtxPath)
+		doc := ParseMarkdownSections(string(raw))
+		return &ipc.ContextConflictError{
+			SpaceID:          latest.ID,
+			ExpectedRevision: p.ExpectedRevision,
+			Conflict: ipc.SpaceContextConflict{
+				CurrentRevision: latest.ContextRevision,
+				CurrentSections: doc.ToSectionPatches(),
+				NextStep:        fmt.Sprintf("Retry space.context_write with expected_revision=%d using surgical section patches merged against current_sections.", latest.ContextRevision),
+			},
+		}
+	}
+
+	if curSpace.ContextRevision != p.ExpectedRevision {
+		return nil, buildConflict(curSpace)
+	}
+
+	// Build candidate content: surgical section patch merge or full-document write.
+	var nextContent string
+	if len(p.Sections) > 0 {
+		existingBytes, rErr := os.ReadFile(absCtxPath)
+		if rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("orchestrator: read context.md for section merge: %w", rErr)
+		}
+		existing := string(existingBytes)
+		if strings.TrimSpace(existing) == "" {
+			existing = renderInitialSpaceContextMD(curSpace)
+		}
+		nextContent = MergeMarkdownSections(existing, p.Sections)
+	} else {
+		nextContent = p.Content
+	}
+
+	// Enforce 12 KiB soft limit (auto-tidy/archive) and 32 KiB hard limit,
+	// asserting byte-for-byte invariance of locked sections.
+	tidiedContent, archiveChunk, didTidy, tidyErr := TidySpaceContext(nextContent, ContextSoftLimitBytes, ContextHardLimitBytes, time.Now().UTC())
+	if tidyErr != nil {
+		return nil, tidyErr
+	}
+	nextContent = tidiedContent
+
+	// Re-check latest.revision atomically via optimistic lock BEFORE committing
+	// the write (and archive) to disk so concurrent writers never get clobbered.
+	updated, err := o.store.BumpSpaceContextRevision(ctx, p.SpaceID, p.ExpectedRevision)
+	if err != nil {
+		if errors.Is(err, store.ErrVersionConflict) {
+			if latest, gErr := o.store.GetSpace(ctx, p.SpaceID); gErr == nil {
+				return nil, buildConflict(latest)
+			}
+		}
+		return nil, err
+	}
+
+	archivePath := ""
+	if didTidy && strings.TrimSpace(archiveChunk) != "" {
+		archivePath = filepath.Join(filepath.Dir(absCtxPath), "context-archive.md")
+		existingArchive, _ := os.ReadFile(archivePath)
+		var combined []byte
+		if len(existingArchive) == 0 {
+			combined = append(combined, []byte(fmt.Sprintf("# Context Archive: %s (%s)\n", updated.Name, updated.Slug))...)
+		} else {
+			combined = append(combined, existingArchive...)
+		}
+		combined = append(combined, []byte(archiveChunk)...)
+		if err := config.WriteFileAtomic(archivePath, combined, config.FilePerm); err != nil {
+			return nil, fmt.Errorf("orchestrator: write context-archive.md: %w", err)
+		}
+	}
+
+	if err := config.WriteFileAtomic(absCtxPath, []byte(nextContent), config.FilePerm); err != nil {
 		return nil, err
 	}
 	o.publishEvent(ipc.EventSpaceUpdated, updated)
-	return &ipc.SpaceContextWriteResult{Space: updated}, nil
+	return &ipc.SpaceContextWriteResult{
+		Space:       updated,
+		Tidied:      didTidy,
+		ArchivePath: archivePath,
+	}, nil
 }
 
 // --- StateService (chief-ctl 2) ---

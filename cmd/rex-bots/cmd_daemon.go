@@ -266,10 +266,39 @@ func (a *app) runDaemon(ctx context.Context, opts daemonOptions) error {
 		}()
 	}
 
+	leaseState, existingLease, leaseErr := config.InspectPIDLease(paths.DaemonPID)
+	switch leaseState {
+	case config.LeaseStateActive:
+		return fmt.Errorf("daemon already running (pid=%d)", existingLease.PID)
+	case config.LeaseStateIndeterminate:
+		return fmt.Errorf("refusing to start daemon: daemon.pid lease state is indeterminate: %v", leaseErr)
+	}
+
 	srv, err := ipc.NewServer(sockPath, orch.IPCService(), hub)
 	if err != nil {
 		return fmt.Errorf("create ipc server: %w", err)
 	}
+	srv.SetPIDPath(paths.DaemonPID)
+	if err := srv.CleanStaleSocket(); err != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = orch.Shutdown(shutCtx)
+		cancel()
+		if errors.Is(err, ipc.ErrSocketInUse) {
+			return fmt.Errorf("daemon already running on %s", sockPath)
+		}
+		return fmt.Errorf("clean stale socket: %w", err)
+	}
+
+	if _, err := config.WritePIDLease(paths.DaemonPID, os.Getpid()); err != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = orch.Shutdown(shutCtx)
+		cancel()
+		return fmt.Errorf("write daemon.pid: %w", err)
+	}
+	defer func() {
+		_ = os.Remove(paths.DaemonPID)
+	}()
+
 	// Pass context.Background() to srv.Start so in-flight RPCs are drained cleanly
 	// by srv.Shutdown(shutCtx) during SIGINT/SIGTERM instead of being aborted early.
 	if err := srv.Start(context.Background()); err != nil {
@@ -281,18 +310,6 @@ func (a *app) runDaemon(ctx context.Context, opts daemonOptions) error {
 		}
 		return fmt.Errorf("start ipc server: %w", err)
 	}
-
-	pidStr := strconv.Itoa(os.Getpid()) + "\n"
-	if err := config.WriteFileAtomic(paths.DaemonPID, []byte(pidStr), config.FilePerm); err != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = srv.Shutdown(shutCtx)
-		_ = orch.Shutdown(shutCtx)
-		cancel()
-		return fmt.Errorf("write daemon.pid: %w", err)
-	}
-	defer func() {
-		_ = os.Remove(paths.DaemonPID)
-	}()
 
 	fmt.Fprintf(a.stdout, "rex-bots daemon listening on %s (pid=%d)\n", sockPath, os.Getpid())
 	if opts.ReadyCh != nil {

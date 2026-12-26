@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -68,9 +69,11 @@ var (
 
 // Store provides transactional SQLite persistence for all rex-bots state.
 type Store struct {
-	db      *sql.DB
-	dbPath  string
-	writeMu sync.Mutex
+	db                  *sql.DB
+	dbPath              string
+	writeMu             sync.Mutex
+	retentionMu         sync.Mutex
+	lastFgWriteUnixNano atomic.Int64
 }
 
 // Open opens (or creates) the SQLite database at dbPath, configures WAL mode,
@@ -189,8 +192,10 @@ func verifyPragmas(ctx context.Context, db *sql.DB) error {
 // Serializing writes within the process prevents intra-process SQLITE_BUSY
 // contention while WAL mode allows concurrent readers without blocking.
 func (s *Store) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	s.lastFgWriteUnixNano.Store(time.Now().UTC().UnixNano())
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	s.lastFgWriteUnixNano.Store(time.Now().UTC().UnixNano())
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -204,6 +209,40 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) erro
 		return fmt.Errorf("store: commit tx: %w", err)
 	}
 	return nil
+}
+
+// withBackgroundWriteTx executes fn inside a serialized SQLite transaction
+// without marking foreground write activity, used by low-priority background
+// retention sweeps.
+func (s *Store) withBackgroundWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin background tx: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit background tx: %w", err)
+	}
+	return nil
+}
+
+// RecentForegroundWrite reports whether a foreground SQLite write occurred
+// within the given lookback window.
+func (s *Store) RecentForegroundWrite(window time.Duration) bool {
+	if s == nil || window <= 0 {
+		return false
+	}
+	last := s.lastFgWriteUnixNano.Load()
+	if last == 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, last)) < window
 }
 
 func nowUTC() time.Time {

@@ -25,11 +25,22 @@ type CronDispatchSpec struct {
 	NoReview     bool               `json:"no_review,omitempty"`
 	Goal         string             `json:"goal"`
 	DoneWhen     string             `json:"done_when"`
+	DoneChecks   []store.DoneCheck  `json:"done_checks,omitempty"`
 }
 
 // --- ipc.CronService implementation on Orchestrator ---
 
 func (o *Orchestrator) CronAdd(ctx context.Context, p ipc.CronAddParams) (*store.CronJob, error) {
+	if strings.TrimSpace(p.ActiveHours) != "" {
+		if _, _, err := ParseActiveHours(p.ActiveHours); err != nil {
+			return nil, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
+		}
+	}
+	if strings.TrimSpace(p.Timezone) != "" {
+		if _, err := time.LoadLocation(strings.TrimSpace(p.Timezone)); err != nil {
+			return nil, fmt.Errorf("%w: invalid timezone %q: %v", store.ErrInvalidInput, p.Timezone, err)
+		}
+	}
 	next, err := ComputeNextSchedule(p.ScheduleExpr, time.Now().UTC())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
@@ -40,6 +51,8 @@ func (o *Orchestrator) CronAdd(ctx context.Context, p ipc.CronAddParams) (*store
 		ScheduleExpr:     p.ScheduleExpr,
 		PrecheckCmd:      p.PrecheckCmd,
 		DispatchSpecJSON: p.DispatchSpecJSON,
+		ActiveHours:      p.ActiveHours,
+		Timezone:         p.Timezone,
 		Enabled:          p.Enabled,
 		NextRunAt:        next,
 	})
@@ -66,11 +79,18 @@ func (o *Orchestrator) CronRunNow(ctx context.Context, p ipc.CronRunNowParams) (
 }
 
 // RunDueCronJobs evaluates all enabled due cron jobs.
-// When quota is below the low-quota threshold (or in 429 cooldown), background
-// cron dispatches are paused with 0 LLM calls. Jobs with a failing precheck_cmd
-// also exit cleanly with 0 LLM calls and 0 tokens consumed.
+// It enforces:
+//  1. Sleep-drift guard: if now - job.NextRunAt > driftThreshold (e.g. after Mac
+//     sleep wake), skip the stale backlog burst and advance next_run_at cleanly.
+//  2. Active-hours window: if configured (e.g. "09:00-22:00" or midnight-crossing
+//     "22:00-06:00" in an IANA timezone), skip outside active hours.
+//  3. Low-quota circuit breaker & local precheck_cmd gating (0 LLM calls).
 func (o *Orchestrator) RunDueCronJobs(ctx context.Context) int {
-	now := time.Now().UTC()
+	return o.runDueCronJobsAt(ctx, time.Now().UTC())
+}
+
+func (o *Orchestrator) runDueCronJobsAt(ctx context.Context, now time.Time) int {
+	now = now.UTC()
 	due, err := o.store.ListDueCronJobs(ctx, now)
 	if err != nil || len(due) == 0 {
 		return 0
@@ -85,8 +105,27 @@ func (o *Orchestrator) RunDueCronJobs(ctx context.Context) int {
 		}
 		return 0
 	}
+	driftThreshold := o.cronDriftThreshold
+	if driftThreshold <= 0 {
+		driftThreshold = DefaultCronDriftThreshold
+	}
 	triggered := 0
 	for _, job := range due {
+		nextRun, nErr := ComputeNextSchedule(job.ScheduleExpr, now)
+		if nErr != nil {
+			nextRun = now.Add(time.Hour)
+		}
+		if !job.NextRunAt.IsZero() && now.Sub(job.NextRunAt) > driftThreshold {
+			_, _ = o.store.RecordCronJobRun(ctx, job.ID, now, nextRun, "skipped_sleep_drift")
+			continue
+		}
+		if strings.TrimSpace(job.ActiveHours) != "" {
+			inWindow, wErr := IsWithinActiveHours(now, job.ActiveHours, job.Timezone)
+			if wErr == nil && !inWindow {
+				_, _ = o.store.RecordCronJobRun(ctx, job.ID, now, nextRun, "skipped_inactive_hours")
+				continue
+			}
+		}
 		res, err := o.executeCronJob(ctx, job, now)
 		if err == nil && res != nil && res.Triggered {
 			triggered++
@@ -170,6 +209,7 @@ func (o *Orchestrator) executeCronJob(ctx context.Context, job store.CronJob, no
 		NoReview:     spec.NoReview,
 		Goal:         goal,
 		DoneWhen:     doneWhen,
+		DoneChecks:   spec.DoneChecks,
 	})
 	if err != nil {
 		updated, _ := o.store.RecordCronJobRun(ctx, job.ID, now, nextRun, "error_dispatch")
@@ -187,6 +227,72 @@ func (o *Orchestrator) executeCronJob(ctx context.Context, job store.CronJob, no
 		DispatchID:  disp.ID,
 		Reason:      "dispatched",
 	}, nil
+}
+
+// ParseActiveHours parses an "HH:MM-HH:MM" active window (e.g. "09:00-22:00"
+// or midnight-crossing "22:00-06:00") into start/end minutes since midnight.
+func ParseActiveHours(spec string) (startMin, endMin int, err error) {
+	spec = strings.TrimSpace(spec)
+	parts := strings.Split(spec, "-")
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("invalid active_hours %q (expected HH:MM-HH:MM)", spec)
+	}
+	startMin, err = parseHHMM(parts[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid active_hours start %q: %w", parts[0], err)
+	}
+	endMin, err = parseHHMM(parts[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid active_hours end %q: %w", parts[1], err)
+	}
+	return startMin, endMin, nil
+}
+
+func parseHHMM(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	hm := strings.Split(raw, ":")
+	if len(hm) != 2 {
+		return 0, fmt.Errorf("expected HH:MM")
+	}
+	h, err1 := strconv.Atoi(strings.TrimSpace(hm[0]))
+	m, err2 := strconv.Atoi(strings.TrimSpace(hm[1]))
+	if err1 != nil || err2 != nil || m < 0 || m > 59 || h < 0 || h > 24 || (h == 24 && m != 0) {
+		return 0, fmt.Errorf("out of range %q", raw)
+	}
+	return h*60 + m, nil
+}
+
+// IsWithinActiveHours reports whether now falls inside activeHours ("HH:MM-HH:MM")
+// evaluated in the given IANA timezone (defaulting to UTC when empty).
+// Midnight-crossing windows (e.g. "22:00-06:00") are supported natively.
+func IsWithinActiveHours(now time.Time, activeHours, tzName string) (bool, error) {
+	activeHours = strings.TrimSpace(activeHours)
+	if activeHours == "" {
+		return true, nil
+	}
+	startMin, endMin, err := ParseActiveHours(activeHours)
+	if err != nil {
+		return false, err
+	}
+	loc := time.UTC
+	if tz := strings.TrimSpace(tzName); tz != "" {
+		loaded, lErr := time.LoadLocation(tz)
+		if lErr != nil {
+			return false, fmt.Errorf("invalid timezone %q: %w", tz, lErr)
+		}
+		loc = loaded
+	}
+	local := now.In(loc)
+	curMin := local.Hour()*60 + local.Minute()
+	if startMin == endMin {
+		// Full 24h window.
+		return true, nil
+	}
+	if startMin < endMin {
+		return curMin >= startMin && curMin < endMin, nil
+	}
+	// Midnight-crossing window, e.g. 22:00-06:00.
+	return curMin >= startMin || curMin < endMin, nil
 }
 
 // ComputeNextSchedule calculates the next UTC run time for `@every <dur>`,

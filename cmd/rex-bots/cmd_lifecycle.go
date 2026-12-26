@@ -131,7 +131,8 @@ func readDaemonPIDFile(pidPath string) (int, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	firstLine := strings.SplitN(strings.TrimSpace(string(raw)), "\n", 2)[0]
+	pid, err := strconv.Atoi(strings.TrimSpace(firstLine))
 	if err != nil || pid <= 1 {
 		return 0, true, fmt.Errorf("invalid pid in %s: %q", pidPath, strings.TrimSpace(string(raw)))
 	}
