@@ -17,6 +17,8 @@ const (
 	ActionMoveUp
 	ActionJumpTop
 	ActionJumpBottom
+	ActionScrollDown
+	ActionScrollUp
 	ActionFocusNext
 	ActionFocusPrev
 	ActionPrevSpace
@@ -26,6 +28,7 @@ const (
 	ActionApprove
 	ActionApproveSimilar
 	ActionDeny
+	ActionDenyWithNote
 	ActionOpenLeaf
 	ActionMerge
 	ActionCreatePR
@@ -105,6 +108,20 @@ var boardKeyBindingsList = []KeyBinding{
 		Keys:        []string{"G", "end"},
 		KeyLabel:    "G / End",
 		Description: "Jump to last row",
+		Group:       KeyGroupNavigation,
+	},
+	{
+		Action:      ActionScrollDown,
+		Keys:        []string{"ctrl+d", "pgdown"},
+		KeyLabel:    "^D / PgDn",
+		Description: "Scroll board viewport down",
+		Group:       KeyGroupNavigation,
+	},
+	{
+		Action:      ActionScrollUp,
+		Keys:        []string{"ctrl+u", "pgup"},
+		KeyLabel:    "^U / PgUp",
+		Description: "Scroll board viewport up",
 		Group:       KeyGroupNavigation,
 	},
 	{
@@ -194,6 +211,15 @@ var boardKeyBindingsList = []KeyBinding{
 		Group:              KeyGroupActions,
 		ShowInWideFooter:   true,
 		ShowInNarrowFooter: true,
+	},
+	{
+		Action:      ActionDenyWithNote,
+		Keys:        []string{"D"},
+		KeyLabel:    "D",
+		FooterKey:   "D",
+		ShortLabel:  "Deny+Note",
+		Description: "Deny selected Needs You item with optional note",
+		Group:       KeyGroupActions,
 	},
 	{
 		Action:             ActionOpenLeaf,

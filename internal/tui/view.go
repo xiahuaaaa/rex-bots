@@ -29,6 +29,7 @@ var (
 // crisp single-line summary for board list cards. Full multi-line reports
 // remain intact inside ViewDetail.
 func sanitizeCardSummary(raw string) string {
+	raw = sanitizeTerminalText(raw)
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
@@ -128,12 +129,16 @@ func (m Model) renderFrame() (string, []hitZone) {
 	if m.hasBanner() {
 		bannerH = 1
 	}
+	modalH := 0
+	if m.denyModalOpen {
+		modalH = 1
+	}
 
 	// Measure footer height before sizing body; render with exact Y coordinates after body.
 	footerPreview, _ := m.renderFooterWithZones(w, 0)
 	footerH := lipgloss.Height(footerPreview)
 
-	bodyHeight := h - headerH - footerH - bannerH
+	bodyHeight := h - headerH - footerH - bannerH - modalH
 	if bodyHeight < 6 {
 		bodyHeight = 6
 	}
@@ -155,13 +160,17 @@ func (m Model) renderFrame() (string, []hitZone) {
 	}
 
 	bodyActualH := lipgloss.Height(body)
-	bannerOriginY := headerH + bodyActualH
-	banner, bannerZones := m.renderBannerWithZones(w, bannerOriginY)
-	actualBannerH := 0
+	nextOriginY := headerH + bodyActualH
+	banner, bannerZones := m.renderBannerWithZones(w, nextOriginY)
 	if banner != "" {
-		actualBannerH = lipgloss.Height(banner)
+		nextOriginY += lipgloss.Height(banner)
 	}
-	footerOriginY := bannerOriginY + actualBannerH
+	denyModal := ""
+	if m.denyModalOpen {
+		denyModal = m.renderDenyModalBar(w)
+		nextOriginY += lipgloss.Height(denyModal)
+	}
+	footerOriginY := nextOriginY
 	footer, footerZones := m.renderFooterWithZones(w, footerOriginY)
 
 	zones := make([]hitZone, 0, len(bodyZones)+len(bannerZones)+len(footerZones))
@@ -172,6 +181,9 @@ func (m Model) renderFrame() (string, []hitZone) {
 	parts := []string{header, body}
 	if banner != "" {
 		parts = append(parts, banner)
+	}
+	if denyModal != "" {
+		parts = append(parts, denyModal)
 	}
 	parts = append(parts, footer)
 	return lipgloss.JoinVertical(lipgloss.Left, parts...), zones
@@ -596,7 +608,7 @@ func (m Model) renderSpacesColumnWithZones(width, innerH, originX, originY int) 
 			dot = ic.DotActive
 		}
 		cnt := m.spaceOpenCount(sp.ID)
-		rowText := fmt.Sprintf("%s%s %s (%d)", cursor, dot, sp.Slug, cnt)
+		rowText := fmt.Sprintf("%s%s %s (%d)", cursor, dot, sanitizeSingleLineTerminalText(sp.Slug), cnt)
 		if m.spaceCursor == idx {
 			rowText = th.SelectedRow.Render(truncateWidth(rowText, width))
 		} else if m.spaceHasNeedsYou(sp.ID) {
@@ -726,7 +738,124 @@ func (m Model) renderSectionHeader(icon, label string, count int, accent lipglos
 	return accent.Render(icon) + " " + th.SectionTitle.Render(label) + " " + th.SectionCount.Render(fmt.Sprintf("(%d)", count))
 }
 
-func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (string, []hitZone) {
+type rowLineSpan struct {
+	startLine      int
+	endLine        int
+	hasScope       bool
+	scopeLineIdx   int
+	scopeTruncated bool
+}
+
+type mainBoardLayout struct {
+	lines    []string
+	zones    []hitZone
+	rowSpans []rowLineSpan
+}
+
+type boardViewport struct {
+	scrollTop int
+	topInd    int
+	botInd    int
+	contentH  int
+	visStart  int
+	visEnd    int
+	above     int
+	below     int
+}
+
+func calcBoardMaxScroll(totalLines, maxLines int) int {
+	if maxLines <= 0 || totalLines <= maxLines {
+		return 0
+	}
+	if maxLines < 3 {
+		return totalLines - maxLines
+	}
+	return totalLines - (maxLines - 1)
+}
+
+func computeBoardViewport(totalLines, maxLines, scrollTop int) boardViewport {
+	if maxLines <= 0 || totalLines <= maxLines {
+		end := totalLines - 1
+		if end < 0 {
+			end = -1
+		}
+		return boardViewport{
+			scrollTop: 0,
+			contentH:  totalLines,
+			visStart:  0,
+			visEnd:    end,
+		}
+	}
+	maxOff := calcBoardMaxScroll(totalLines, maxLines)
+	if scrollTop < 0 {
+		scrollTop = 0
+	}
+	if scrollTop > maxOff {
+		scrollTop = maxOff
+	}
+	if maxLines < 3 {
+		visEnd := scrollTop + maxLines - 1
+		if visEnd >= totalLines {
+			visEnd = totalLines - 1
+		}
+		return boardViewport{
+			scrollTop: scrollTop,
+			contentH:  visEnd - scrollTop + 1,
+			visStart:  scrollTop,
+			visEnd:    visEnd,
+			above:     scrollTop,
+			below:     max(0, totalLines-1-visEnd),
+		}
+	}
+	topInd := 0
+	if scrollTop > 0 {
+		topInd = 1
+	}
+	contentH := maxLines - topInd
+	botInd := 0
+	if scrollTop+contentH < totalLines {
+		botInd = 1
+		contentH = maxLines - topInd - botInd
+	}
+	visEnd := scrollTop + contentH - 1
+	if visEnd >= totalLines {
+		visEnd = totalLines - 1
+	}
+	return boardViewport{
+		scrollTop: scrollTop,
+		topInd:    topInd,
+		botInd:    botInd,
+		contentH:  visEnd - scrollTop + 1,
+		visStart:  scrollTop,
+		visEnd:    visEnd,
+		above:     scrollTop,
+		below:     max(0, totalLines-1-visEnd),
+	}
+}
+
+func (m Model) isSelectedScopeVisible() (visible bool, truncated bool) {
+	boardW, maxLines := m.boardViewportDimensions()
+	layout := m.buildMainBoardLayout(boardW, 0, 0)
+	if m.rowCursor < 0 || m.rowCursor >= len(layout.rowSpans) {
+		return false, false
+	}
+	span := layout.rowSpans[m.rowCursor]
+	if !span.hasScope || span.scopeLineIdx < 0 || span.scopeLineIdx >= len(layout.lines) {
+		return false, false
+	}
+	vp := computeBoardViewport(len(layout.lines), maxLines, m.boardScrollTop)
+	if span.scopeLineIdx < vp.visStart || span.scopeLineIdx > vp.visEnd {
+		return false, span.scopeTruncated
+	}
+	// Verify directly against the actual rendered visible line.
+	renderedLine := layout.lines[span.scopeLineIdx]
+	if !strings.Contains(renderedLine, "Scope:") {
+		return false, span.scopeTruncated
+	}
+	return true, span.scopeTruncated
+}
+
+func (m Model) buildMainBoardLayout(width, originX, originY int) mainBoardLayout {
 	th := m.theme
 	ic := m.icons
 	if width < 20 {
@@ -741,14 +870,12 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 		headerLine := th.SectionTitle.Render(truncateWidth(headerRaw, width))
 		lines := []string{headerLine, divider}
 		lines = append(lines, m.renderEmptyStateCard(width)...)
-		if maxLines > 0 && len(lines) > maxLines {
-			lines = lines[:maxLines]
-		}
-		return strings.Join(lines, "\n"), nil
+		return mainBoardLayout{lines: lines}
 	}
 
 	var lines []string
 	var zones []hitZone
+	var rowSpans []rowLineSpan
 	rowIdx := 0
 
 	appendSectionHeader := func(icon, title string, count int, accent lipgloss.Style) {
@@ -767,9 +894,17 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 			}
 			selected := m.focus == FocusBoard && m.rowCursor == rowIdx
 			cardStart := len(lines)
-			cardLines, inlineZones := m.renderNeedsYouCardWithZones(r, width, selected, rowIdx, originX, originY+cardStart)
+			cardLines, inlineZones, scopeOff, scopeTrunc := m.renderNeedsYouCardWithZones(r, width, selected, rowIdx, originX, originY+cardStart)
 			lines = append(lines, cardLines...)
 			cardEnd := len(lines) - 1
+			span := rowLineSpan{
+				startLine:      cardStart,
+				endLine:        cardEnd,
+				hasScope:       scopeOff >= 0,
+				scopeLineIdx:   cardStart + scopeOff,
+				scopeTruncated: scopeTrunc,
+			}
+			rowSpans = append(rowSpans, span)
 			zones = append(zones, hitZone{
 				x1:     originX,
 				y1:     originY + cardStart,
@@ -797,6 +932,7 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 			cardLines, inlineZones := m.renderReadyCardWithZones(r, width, selected, rowIdx, originX, originY+cardStart)
 			lines = append(lines, cardLines...)
 			cardEnd := len(lines) - 1
+			rowSpans = append(rowSpans, rowLineSpan{startLine: cardStart, endLine: cardEnd, scopeLineIdx: -1})
 			zones = append(zones, hitZone{
 				x1:     originX,
 				y1:     originY + cardStart,
@@ -824,6 +960,7 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 			cardLines, inlineZones := m.renderWorkerCardWithZones(r, width, selected, rowIdx, originX, originY+cardStart)
 			lines = append(lines, cardLines...)
 			cardEnd := len(lines) - 1
+			rowSpans = append(rowSpans, rowLineSpan{startLine: cardStart, endLine: cardEnd, scopeLineIdx: -1})
 			zones = append(zones, hitZone{
 				x1:     originX,
 				y1:     originY + cardStart,
@@ -841,6 +978,7 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 			cardLines := m.renderWatchCard(r, width, selected)
 			lines = append(lines, cardLines...)
 			cardEnd := len(lines) - 1
+			rowSpans = append(rowSpans, rowLineSpan{startLine: cardStart, endLine: cardEnd, scopeLineIdx: -1})
 			zones = append(zones, hitZone{
 				x1:     originX,
 				y1:     originY + cardStart,
@@ -872,8 +1010,10 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 		} else {
 			headLine = th.SectionTitle.Render(headLine)
 		}
-		headY := originY + len(lines)
+		headLineIdx := len(lines)
+		headY := originY + headLineIdx
 		lines = append(lines, headLine)
+		rowSpans = append(rowSpans, rowLineSpan{startLine: headLineIdx, endLine: headLineIdx, scopeLineIdx: -1})
 		zones = append(zones, hitZone{
 			x1:     originX,
 			y1:     headY,
@@ -891,6 +1031,7 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 				cardLines := m.renderPlannedCard(r, width, pSelected)
 				lines = append(lines, cardLines...)
 				cardEnd := len(lines) - 1
+				rowSpans = append(rowSpans, rowLineSpan{startLine: cardStart, endLine: cardEnd, scopeLineIdx: -1})
 				zones = append(zones, hitZone{
 					x1:     originX,
 					y1:     originY + cardStart,
@@ -904,22 +1045,65 @@ func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (
 		}
 	}
 
-	if maxLines > 0 && len(lines) > maxLines {
-		lines = lines[:maxLines]
-		maxY := originY + maxLines - 1
-		var clipped []hitZone
-		for _, z := range zones {
-			if z.y1 > maxY {
-				continue
-			}
-			if z.y2 > maxY {
-				z.y2 = maxY
-			}
-			clipped = append(clipped, z)
-		}
-		zones = clipped
+	return mainBoardLayout{
+		lines:    lines,
+		zones:    zones,
+		rowSpans: rowSpans,
 	}
-	return strings.Join(lines, "\n"), zones
+}
+
+func (m Model) renderMainBoardWithZones(width, maxLines, originX, originY int) (string, []hitZone) {
+	th := m.theme
+	if width < 20 {
+		width = 20
+	}
+	layout := m.buildMainBoardLayout(width, originX, originY)
+	totalLines := len(layout.lines)
+	if totalLines == 0 {
+		return "", nil
+	}
+	if maxLines <= 0 || totalLines <= maxLines {
+		return strings.Join(layout.lines, "\n"), layout.zones
+	}
+
+	vp := computeBoardViewport(totalLines, maxLines, m.boardScrollTop)
+	visible := make([]string, 0, maxLines)
+	if vp.topInd > 0 {
+		ind := fmt.Sprintf("↑%d", vp.above)
+		visible = append(visible, th.Muted.Render(truncateWidth(ind, width)))
+	}
+	if vp.visStart <= vp.visEnd && vp.visStart < totalLines {
+		end := vp.visEnd + 1
+		if end > totalLines {
+			end = totalLines
+		}
+		visible = append(visible, layout.lines[vp.visStart:end]...)
+	}
+	if vp.botInd > 0 {
+		ind := fmt.Sprintf("↓%d", vp.below)
+		visible = append(visible, th.Muted.Render(truncateWidth(ind, width)))
+	}
+
+	// Translate all hitZones by (vp.topInd - vp.visStart) and clip strictly to
+	// the visible content viewport so scrolled mouse clicks stay 100% accurate.
+	translated := make([]hitZone, 0, len(layout.zones))
+	for _, z := range layout.zones {
+		vY1 := z.y1 - originY
+		vY2 := z.y2 - originY
+		if vY2 < vp.visStart || vY1 > vp.visEnd {
+			continue
+		}
+		if vY1 < vp.visStart {
+			vY1 = vp.visStart
+		}
+		if vY2 > vp.visEnd {
+			vY2 = vp.visEnd
+		}
+		z.y1 = originY + vp.topInd + (vY1 - vp.visStart)
+		z.y2 = originY + vp.topInd + (vY2 - vp.visStart)
+		translated = append(translated, z)
+	}
+	return strings.Join(visible, "\n"), translated
 }
 
 func isActionableReadyItem(it *store.Item) bool {
@@ -998,7 +1182,7 @@ func (m Model) renderCardHeaderLine(width int, selected bool, railStyle, chipSty
 	return railStyle.Render("┃") + pointer + " " + chipStyle.Render(chipText) + metaClipped
 }
 
-func (m Model) renderNeedsYouCardWithZones(row BoardRow, width int, selected bool, rowIdx, originX, cardOriginY int) ([]string, []hitZone) {
+func (m Model) renderNeedsYouCardWithZones(row BoardRow, width int, selected bool, rowIdx, originX, cardOriginY int) ([]string, []hitZone, int, bool) {
 	th := m.theme
 	ic := m.icons
 	it := row.Item
@@ -1020,10 +1204,10 @@ func (m Model) renderNeedsYouCardWithZones(row BoardRow, width int, selected boo
 
 	var metaParts []string
 	if dispTag != "" {
-		metaParts = append(metaParts, dispTag)
+		metaParts = append(metaParts, sanitizeSingleLineTerminalText(dispTag))
 	}
 	if row.SpaceSlug != "" {
-		metaParts = append(metaParts, row.SpaceSlug)
+		metaParts = append(metaParts, sanitizeSingleLineTerminalText(row.SpaceSlug))
 	}
 	if age != "" {
 		metaParts = append(metaParts, "("+age+")")
@@ -1034,48 +1218,87 @@ func (m Model) renderNeedsYouCardWithZones(row BoardRow, width int, selected boo
 	out := []string{line1}
 	var actionZones []hitZone
 	innerW := max(10, width-2)
+	scopeOffset := -1
+	scopeTruncated := false
 
 	if row.Permission != nil {
-		cmdLine := sanitizeCardSummary(formatPermissionCommand(row.Permission))
-		out = append(out, renderCardLineWithRail(th.RailDanger, th.Text.Render(truncateWidth("  "+cmdLine, innerW))))
+		cmdRaw := formatPermissionCommand(row.Permission)
+		var cmdStyled string
+		if isShellCommandTool(row.Permission.ToolName) {
+			cmdStyled = "  " + highlightShellPreview(cmdRaw, max(8, innerW-2), th)
+		} else {
+			cmdStyled = th.Text.Render(truncateWidth("  "+cmdRaw, innerW))
+		}
+		out = append(out, renderCardLineWithRail(th.RailDanger, cmdStyled))
 		if reason := sanitizeCardSummary(extractPermissionReason(row.Permission, it)); reason != "" {
 			out = append(out, renderCardLineWithRail(th.RailDanger, th.Muted.Render(truncateWidth("  Reason: "+reason, innerW))))
 		}
-		rememberable := canRememberPermissionRule(row.Permission, row.Dispatch)
-		var hintRaw string
-		var specs []inlineButtonSpec
+		sig, rememberable := permissionRuleSignature(row.Permission, row.Dispatch)
 		if rememberable {
-			if m.isNarrow() || innerW < 64 {
-				hintRaw = "  [a] Allow  [A] Similar  [d] Deny  [s] Step"
+			scopeLabel := sanitizeSingleLineTerminalText(sig.Label)
+			scopePlain := "  Scope: " + scopeLabel
+			scopeFit := truncateWidth(scopePlain, innerW)
+			scopeTruncated = lipgloss.Width(scopePlain) > innerW
+			scopeOffset = len(out)
+			if lipgloss.Width("  Scope: ") < innerW && !scopeTruncated {
+				out = append(out, renderCardLineWithRail(th.RailDanger, th.AccentTag.Render("  Scope: ")+th.Subtext.Render(scopeLabel)))
+			} else {
+				out = append(out, renderCardLineWithRail(th.RailDanger, th.AccentTag.Render(scopeFit)))
+			}
+			if m.confirmSimilarKey != "" && m.confirmSimilarKey == rowEntityKey(row) {
+				confirmMsg := "  Confirm [A] again to save space rule · [Esc] Cancel"
+				if m.confirmSimilarReason != "" {
+					confirmMsg = fmt.Sprintf("  Confirm [A] again (%s) · [Esc] Cancel", m.confirmSimilarReason)
+				}
+				out = append(out, renderCardLineWithRail(th.RailWarn, th.HandedTag.Render(truncateWidth(confirmMsg, innerW))))
+			}
+		}
+		var specs []inlineButtonSpec
+		sep := "   "
+		if rememberable {
+			if m.isNarrow() || innerW < 82 {
+				sep = "  "
 				specs = []inlineButtonSpec{
 					{token: "[a] Allow", action: ActionApprove},
 					{token: "[A] Similar", action: ActionApproveSimilar},
 					{token: "[d] Deny", action: ActionDeny},
+					{token: "[D] Note", action: ActionDenyWithNote},
 					{token: "[s] Step", action: ActionStepIn},
 				}
 			} else {
-				hintRaw = "  [a] Allow   [A] Allow similar (space)   [d] Deny   [s] Step in (agy)"
 				specs = []inlineButtonSpec{
 					{token: "[a] Allow", action: ActionApprove},
 					{token: "[A] Allow similar (space)", action: ActionApproveSimilar},
 					{token: "[d] Deny", action: ActionDeny},
+					{token: "[D] Note", action: ActionDenyWithNote},
 					{token: "[s] Step in (agy)", action: ActionStepIn},
 				}
 			}
 		} else {
-			hintRaw = "  [a] Allow   [d] Deny   [s] Step in (agy)"
-			specs = []inlineButtonSpec{
-				{token: "[a] Allow", action: ActionApprove},
-				{token: "[d] Deny", action: ActionDeny},
-				{token: "[s] Step in (agy)", action: ActionStepIn},
+			if m.isNarrow() || innerW < 54 {
+				sep = "  "
+				specs = []inlineButtonSpec{
+					{token: "[a] Allow", action: ActionApprove},
+					{token: "[d] Deny", action: ActionDeny},
+					{token: "[D] Note", action: ActionDenyWithNote},
+					{token: "[s] Step", action: ActionStepIn},
+				}
+			} else {
+				specs = []inlineButtonSpec{
+					{token: "[a] Allow", action: ActionApprove},
+					{token: "[d] Deny", action: ActionDeny},
+					{token: "[D] Note", action: ActionDenyWithNote},
+					{token: "[s] Step in (agy)", action: ActionStepIn},
+				}
 			}
 		}
-		hintPlain := truncateWidth(hintRaw, innerW)
-		hintY := cardOriginY + len(out)
-		// Rail "┃ " occupies 2 columns before hintPlain.
-		actionZones = append(actionZones, collectInlineActionZones(hintPlain, originX+2, hintY, rowIdx, hitAction, specs)...)
-		out = append(out, renderCardLineWithRail(th.RailDanger, m.styleActionHintLine(hintPlain)))
-		return out, actionZones
+		for _, wl := range wrapInlineActionLines(specs, sep, innerW) {
+			hintY := cardOriginY + len(out)
+			// Rail "┃ " occupies 2 columns before wl.plain.
+			actionZones = append(actionZones, collectInlineActionZones(wl.plain, originX+2, hintY, rowIdx, hitAction, wl.specs)...)
+			out = append(out, renderCardLineWithRail(th.RailDanger, m.styleActionHintLine(wl.plain)))
+		}
+		return out, actionZones, scopeOffset, scopeTruncated
 	}
 
 	titleClean := sanitizeCardSummary(it.Title)
@@ -1089,23 +1312,31 @@ func (m Model) renderNeedsYouCardWithZones(row BoardRow, width int, selected boo
 		out = append(out, renderCardLineWithRail(th.RailDanger, th.Subtext.Render(truncateWidth("  "+bodyClean, innerW))))
 	}
 
-	hint := "  [a] Approve   [d] Deny"
-	if it.NeedsYouKind == store.NeedsYouCodeReview || it.NeedsYouKind == store.NeedsYouPlanReview || it.DetailPath != "" {
-		hint += "   [l] Leaf"
+	sep := "   "
+	if m.isNarrow() || innerW < 60 {
+		sep = "  "
 	}
-	if dispTag != "" {
-		hint += "   [s] Step in"
-	}
-	hintPlain := truncateWidth(hint, innerW)
-	hintY := cardOriginY + len(out)
-	actionZones = append(actionZones, collectInlineActionZones(hintPlain, originX+2, hintY, rowIdx, hitAction, []inlineButtonSpec{
+	specs := []inlineButtonSpec{
 		{token: "[a] Approve", action: ActionApprove},
 		{token: "[d] Deny", action: ActionDeny},
-		{token: "[l] Leaf", action: ActionOpenLeaf},
-		{token: "[s] Step in", action: ActionStepIn},
-	})...)
-	out = append(out, renderCardLineWithRail(th.RailDanger, m.styleActionHintLine(hintPlain)))
-	return out, actionZones
+		{token: "[D] Note", action: ActionDenyWithNote},
+	}
+	if it.NeedsYouKind == store.NeedsYouCodeReview || it.NeedsYouKind == store.NeedsYouPlanReview || it.DetailPath != "" {
+		specs = append(specs, inlineButtonSpec{token: "[l] Leaf", action: ActionOpenLeaf})
+	}
+	if dispTag != "" {
+		stepTok := "[s] Step in"
+		if m.isNarrow() || innerW < 54 {
+			stepTok = "[s] Step"
+		}
+		specs = append(specs, inlineButtonSpec{token: stepTok, action: ActionStepIn})
+	}
+	for _, wl := range wrapInlineActionLines(specs, sep, innerW) {
+		hintY := cardOriginY + len(out)
+		actionZones = append(actionZones, collectInlineActionZones(wl.plain, originX+2, hintY, rowIdx, hitAction, wl.specs)...)
+		out = append(out, renderCardLineWithRail(th.RailDanger, m.styleActionHintLine(wl.plain)))
+	}
+	return out, actionZones, -1, false
 }
 
 func (m Model) renderWorkerCardWithZones(row BoardRow, width int, selected bool, rowIdx, originX, cardOriginY int) ([]string, []hitZone) {
@@ -1143,7 +1374,7 @@ func (m Model) renderWorkerCardWithZones(row BoardRow, width int, selected bool,
 
 	metaParts := []string{d.ID}
 	if row.SpaceSlug != "" {
-		metaParts = append(metaParts, row.SpaceSlug)
+		metaParts = append(metaParts, sanitizeSingleLineTerminalText(row.SpaceSlug))
 	}
 	if wsBadge := dispatchWorkspaceBadge(d); wsBadge != "" && d.Role != store.DispatchRoleReviewer {
 		metaParts = append(metaParts, wsBadge)
@@ -1249,17 +1480,16 @@ func (m Model) renderReadyCardWithZones(row BoardRow, width int, selected bool, 
 		}
 		parts := []string{sanitizeCardSummary(it.Title)}
 		if row.SpaceSlug != "" {
-			parts = append(parts, row.SpaceSlug)
+			parts = append(parts, sanitizeSingleLineTerminalText(row.SpaceSlug))
 		}
-		if it.MergeCommit != "" {
-			c := it.MergeCommit
+		if c := sanitizeSingleLineTerminalText(it.MergeCommit); c != "" {
 			if len(c) > 7 {
 				c = c[:7]
 			}
 			parts = append(parts, "Commit: "+c)
 		}
-		if it.PRURL != "" {
-			parts = append(parts, "PR: "+it.PRURL)
+		if prURL := sanitizeSingleLineTerminalText(it.PRURL); prURL != "" {
+			parts = append(parts, "PR: "+prURL)
 		}
 		if age := formatAge(m.cfg.Now(), it.UpdatedAt); age != "" {
 			parts = append(parts, age)
@@ -1276,7 +1506,7 @@ func (m Model) renderReadyCardWithZones(row BoardRow, width int, selected bool, 
 	chipText := fmt.Sprintf(" %s READY ", ic.Ready)
 	metaParts := []string{sanitizeCardSummary(it.Title)}
 	if row.SpaceSlug != "" {
-		metaParts = append(metaParts, row.SpaceSlug)
+		metaParts = append(metaParts, sanitizeSingleLineTerminalText(row.SpaceSlug))
 	}
 	if wsBadge := dispatchWorkspaceBadge(row.Dispatch); wsBadge != "" {
 		metaParts = append(metaParts, wsBadge)
@@ -1303,20 +1533,21 @@ func (m Model) renderReadyCardWithZones(row BoardRow, width int, selected bool, 
 	}
 
 	var detailParts []string
-	if row.Dispatch != nil && strings.TrimSpace(row.Dispatch.DiffStat) != "" {
-		detailParts = append(detailParts, ic.Diff+" Diff: "+strings.TrimSpace(row.Dispatch.DiffStat))
-	} else if row.Dispatch != nil && row.Dispatch.ChangedFiles > 0 {
-		detailParts = append(detailParts, fmt.Sprintf("%s Diff: %d files changed", ic.Diff, row.Dispatch.ChangedFiles))
+	if row.Dispatch != nil {
+		if diffStat := sanitizeSingleLineTerminalText(row.Dispatch.DiffStat); diffStat != "" {
+			detailParts = append(detailParts, ic.Diff+" Diff: "+diffStat)
+		} else if row.Dispatch.ChangedFiles > 0 {
+			detailParts = append(detailParts, fmt.Sprintf("%s Diff: %d files changed", ic.Diff, row.Dispatch.ChangedFiles))
+		}
 	}
-	if it.MergeCommit != "" {
-		c := it.MergeCommit
+	if c := sanitizeSingleLineTerminalText(it.MergeCommit); c != "" {
 		if len(c) > 7 {
 			c = c[:7]
 		}
 		detailParts = append(detailParts, "Commit: "+c)
 	}
-	if it.PRURL != "" {
-		detailParts = append(detailParts, "PR: "+it.PRURL)
+	if prURL := sanitizeSingleLineTerminalText(it.PRURL); prURL != "" {
+		detailParts = append(detailParts, "PR: "+prURL)
 	}
 	if len(detailParts) > 0 {
 		out = append(out, renderCardLineWithRail(th.RailSuccess, th.Muted.Render(truncateWidth("  "+strings.Join(detailParts, "  ·  "), innerW))))
@@ -1371,14 +1602,15 @@ func (m Model) renderWatchCard(row BoardRow, width int, selected bool) []string 
 		kindLabel = "PR"
 	}
 
-	stateLabel := strings.ToUpper(strings.TrimSpace(w.ExternalState))
+	extState := sanitizeSingleLineTerminalText(w.ExternalState)
+	stateLabel := strings.ToUpper(extState)
 	if stateLabel == "" {
 		stateLabel = strings.ToUpper(string(w.Status))
 	}
 	railStyle := th.RailAccent
 	chipStyle := th.ChipAccent
 	metaStyle := th.WorkingTag
-	switch strings.ToLower(strings.TrimSpace(w.ExternalState)) {
+	switch strings.ToLower(extState) {
 	case "needs_you":
 		stateLabel = "NEEDS YOU"
 		railStyle = th.RailDanger
@@ -1395,13 +1627,14 @@ func (m Model) renderWatchCard(row BoardRow, width int, selected bool) []string 
 	}
 
 	chipText := fmt.Sprintf(" %s %s %s ", kindIcon, kindLabel, stateLabel)
+	extRef := sanitizeSingleLineTerminalText(w.ExternalRef)
 	title := sanitizeCardSummary(w.Title)
 	if title == "" {
-		title = w.ExternalRef
+		title = extRef
 	}
 	metaParts := []string{title}
 	if row.SpaceSlug != "" {
-		metaParts = append(metaParts, row.SpaceSlug)
+		metaParts = append(metaParts, sanitizeSingleLineTerminalText(row.SpaceSlug))
 	}
 	if w.LastPolledAt != nil && !w.LastPolledAt.IsZero() {
 		if age := formatAge(m.cfg.Now(), *w.LastPolledAt); age != "" {
@@ -1412,7 +1645,7 @@ func (m Model) renderWatchCard(row BoardRow, width int, selected bool) []string 
 	line1 := m.renderCardHeaderLine(width, selected, railStyle, chipStyle, metaStyle, chipText, strings.Join(metaParts, " · "))
 	sub := sanitizeCardSummary(w.LastSummary)
 	if sub == "" {
-		sub = w.ExternalRef
+		sub = extRef
 	}
 	innerW := max(10, width-2)
 	return []string{
@@ -1431,7 +1664,7 @@ func (m Model) renderPlannedCard(row BoardRow, width int, selected bool) []strin
 	}
 	meta := sanitizeCardSummary(it.Title)
 	if row.SpaceSlug != "" {
-		meta += " · " + row.SpaceSlug
+		meta += " · " + sanitizeSingleLineTerminalText(row.SpaceSlug)
 	}
 	lineRaw := truncateWidth(pointer+ic.Planned+" "+meta, width)
 	var line string
@@ -1444,6 +1677,106 @@ func (m Model) renderPlannedCard(row BoardRow, width int, selected bool) []strin
 		return []string{line, th.Muted.Render(truncateWidth("    "+s, width))}
 	}
 	return []string{line}
+}
+
+func (m Model) renderDenyModalBar(width int) string {
+	th := m.theme
+	avail := max(10, width-2)
+	title := sanitizeSingleLineTerminalText(m.denyModalItemTitle)
+	prompt := "Deny note: "
+	if title != "" && avail >= 52 {
+		prompt = fmt.Sprintf("Deny (%s): ", truncateWidth(title, 20))
+	}
+	const cursor = "█"
+	hint := "  [Enter] Send  [Esc] Cancel"
+	inputWithCursor := m.denyModalInput + cursor
+	line := prompt + inputWithCursor
+	if lipgloss.Width(line+hint) <= avail {
+		line = line + hint
+	} else if lipgloss.Width(line) > avail {
+		// Keep prompt fixed on the left and show a right-aligned tail window
+		// of the input so the cursor and newly typed characters stay visible.
+		inputBudget := avail - lipgloss.Width(prompt) - lipgloss.Width(cursor)
+		if inputBudget <= 0 {
+			line = truncateWidth(prompt, max(1, avail-lipgloss.Width(cursor))) + cursor
+		} else {
+			line = prompt + tailWindowWidth(m.denyModalInput, inputBudget) + cursor
+		}
+	}
+	return th.BannerErr.Width(width).Render(line)
+}
+
+type wrappedActionLine struct {
+	plain string
+	specs []inlineButtonSpec
+}
+
+// wrapInlineActionLines lays out inline action button specs across one or more
+// lines within innerW columns so narrow split widths never clip buttons or drop
+// their mouse hit zones.
+func wrapInlineActionLines(specs []inlineButtonSpec, sep string, innerW int) []wrappedActionLine {
+	const lead = "  "
+	if len(specs) == 0 {
+		return nil
+	}
+	var out []wrappedActionLine
+	cur := ""
+	var curSpecs []inlineButtonSpec
+	flush := func() {
+		if len(curSpecs) == 0 {
+			return
+		}
+		out = append(out, wrappedActionLine{
+			plain: truncateWidth(cur, innerW),
+			specs: curSpecs,
+		})
+		cur = ""
+		curSpecs = nil
+	}
+	for _, sp := range specs {
+		if len(curSpecs) == 0 {
+			cur = lead + sp.token
+			curSpecs = []inlineButtonSpec{sp}
+			continue
+		}
+		candidate := cur + sep + sp.token
+		if lipgloss.Width(candidate) <= innerW {
+			cur = candidate
+			curSpecs = append(curSpecs, sp)
+		} else {
+			flush()
+			cur = lead + sp.token
+			curSpecs = []inlineButtonSpec{sp}
+		}
+	}
+	flush()
+	return out
+}
+
+// tailWindowWidth returns the rightmost runes of s that fit within maxCols
+// display columns, prefixed with '…' when s is wider than maxCols.
+func tailWindowWidth(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= maxCols {
+		return s
+	}
+	if maxCols == 1 {
+		return "…"
+	}
+	runes := []rune(s)
+	cur := 0
+	start := len(runes)
+	for i := len(runes) - 1; i >= 0; i-- {
+		rw := lipgloss.Width(string(runes[i]))
+		if cur+rw+1 > maxCols {
+			break
+		}
+		cur += rw
+		start = i
+	}
+	return "…" + string(runes[start:])
 }
 
 func (m Model) hasBanner() bool {
@@ -1468,7 +1801,7 @@ func (m Model) renderBannerWithZones(width, bannerY int) (string, []hitZone) {
 	}
 	chiefHint := strings.Join(inboxParts, "  ·  ")
 
-	rawBanner := strings.TrimSpace(m.statusBanner)
+	rawBanner := sanitizeSingleLineTerminalText(m.statusBanner)
 	if rawBanner == "" && chiefHint == "" {
 		return "", nil
 	}
@@ -1719,18 +2052,22 @@ func formatPermissionCommand(p *store.PendingPermission) string {
 	if p == nil {
 		return ""
 	}
+	toolName := sanitizeSingleLineTerminalText(p.ToolName)
 	var args map[string]any
 	if err := json.Unmarshal([]byte(p.ToolArgsJSON), &args); err == nil {
 		for _, k := range []string{"CommandLine", "command", "cmd", "Path", "path"} {
-			if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
-				return fmt.Sprintf("%s: %s", p.ToolName, strings.TrimSpace(v))
+			if v, ok := args[k].(string); ok {
+				cleanV := sanitizeSingleLineTerminalText(v)
+				if cleanV != "" {
+					return fmt.Sprintf("%s: %s", toolName, cleanV)
+				}
 			}
 		}
 	}
-	if strings.TrimSpace(p.ToolTitle) != "" {
-		return fmt.Sprintf("%s: %s", p.ToolName, strings.TrimSpace(p.ToolTitle))
+	if cleanTitle := sanitizeSingleLineTerminalText(p.ToolTitle); cleanTitle != "" {
+		return fmt.Sprintf("%s: %s", toolName, cleanTitle)
 	}
-	return p.ToolName
+	return toolName
 }
 
 func extractPermissionReason(p *store.PendingPermission, it *store.Item) string {
@@ -1889,15 +2226,15 @@ func (m Model) detailHeaderLines(innerW int) []string {
 	}
 	lines = append(lines, th.Muted.Render(truncateWidth(strings.Join(metaParts, "  ·  "), innerW)))
 
-	if goal := strings.TrimSpace(d.Goal); goal != "" {
+	if goal := sanitizeSingleLineTerminalText(d.Goal); goal != "" {
 		lines = append(lines, th.Text.Render(truncateWidth("Goal: "+goal, innerW)))
 	}
-	if doneWhen := strings.TrimSpace(d.DoneWhen); doneWhen != "" {
+	if doneWhen := sanitizeSingleLineTerminalText(d.DoneWhen); doneWhen != "" {
 		lines = append(lines, th.Muted.Render(truncateWidth("Done when: "+doneWhen, innerW)))
 	}
-	if wt := strings.TrimSpace(d.WorktreePath); wt != "" {
+	if wt := sanitizeSingleLineTerminalText(d.WorktreePath); wt != "" {
 		lines = append(lines, th.Muted.Render(truncateWidth(ic.Worktree+" Worktree: "+wt, innerW)))
-	} else if repo := strings.TrimSpace(d.RepoPath); repo != "" {
+	} else if repo := sanitizeSingleLineTerminalText(d.RepoPath); repo != "" {
 		label := ic.Direct + " Workspace: " + repo
 		if wsBadge := dispatchWorkspaceBadge(d); wsBadge != "" {
 			label = fmt.Sprintf("%s Workspace %s: %s", ic.Direct, wsBadge, repo)
@@ -1905,7 +2242,7 @@ func (m Model) detailHeaderLines(innerW int) []string {
 		lines = append(lines, th.Muted.Render(truncateWidth(label, innerW)))
 	}
 	if m.detailData != nil && strings.TrimSpace(m.detailData.DiffStat) != "" {
-		lines = append(lines, th.ReviewTag.Render(truncateWidth(ic.Diff+" Diff: "+strings.TrimSpace(m.detailData.DiffStat), innerW)))
+		lines = append(lines, th.ReviewTag.Render(truncateWidth(ic.Diff+" Diff: "+sanitizeSingleLineTerminalText(m.detailData.DiffStat), innerW)))
 	}
 	if mcLine, mcStyle, ok := m.formatMachineCheckLine(d.MachineCheckJSON); ok {
 		lines = append(lines, mcStyle.Render(truncateWidth(mcLine, innerW)))
@@ -1938,20 +2275,22 @@ func (m Model) formatMachineCheckLine(raw string) (string, lipgloss.Style, bool)
 	}
 	var rep machineCheckReportView
 	if err := json.Unmarshal([]byte(trimmed), &rep); err != nil {
-		return "Machine Check: " + sanitizeProgressText(trimmed), th.Muted, true
+		return "Machine Check: " + sanitizeSingleLineTerminalText(trimmed), th.Muted, true
 	}
 
-	summary := strings.TrimSpace(rep.Summary)
+	summary := sanitizeSingleLineTerminalText(rep.Summary)
 	if rep.HasHardPlaceholder || (!rep.Passed && (len(rep.Findings) > 0 || len(rep.MissingFiles) > 0)) {
 		if summary == "" {
 			if len(rep.Findings) > 0 {
 				f := rep.Findings[0]
-				loc := f.File
+				fileClean := sanitizeSingleLineTerminalText(f.File)
+				patternClean := sanitizeSingleLineTerminalText(f.Pattern)
+				loc := fileClean
 				if f.Line > 0 {
-					loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+					loc = fmt.Sprintf("%s:%d", fileClean, f.Line)
 				}
-				if f.Pattern != "" {
-					summary = fmt.Sprintf("WARN %d issue(s) (%s %s)", len(rep.Findings), loc, f.Pattern)
+				if patternClean != "" {
+					summary = fmt.Sprintf("WARN %d issue(s) (%s %s)", len(rep.Findings), loc, patternClean)
 				} else {
 					summary = fmt.Sprintf("WARN %d issue(s) (%s)", len(rep.Findings), loc)
 				}
@@ -1960,12 +2299,13 @@ func (m Model) formatMachineCheckLine(raw string) (string, lipgloss.Style, bool)
 			} else {
 				summary = "WARN issues detected"
 			}
-		} else if len(rep.Findings) > 0 && !strings.Contains(summary, rep.Findings[0].File) {
+		} else if len(rep.Findings) > 0 {
 			f := rep.Findings[0]
-			if f.File != "" {
-				loc := f.File
+			fileClean := sanitizeSingleLineTerminalText(f.File)
+			if fileClean != "" && !strings.Contains(summary, fileClean) {
+				loc := fileClean
 				if f.Line > 0 {
-					loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+					loc = fmt.Sprintf("%s:%d", fileClean, f.Line)
 				}
 				summary = fmt.Sprintf("%s · %s", summary, loc)
 			}
@@ -1992,7 +2332,7 @@ func (m Model) detailTimelineLines(innerW int) []string {
 		innerW = 20
 	}
 	if m.detailErr != "" && len(m.detailEvents) == 0 {
-		return []string{th.BannerErr.Render(truncateWidth("Failed to load progress: "+m.detailErr, innerW))}
+		return []string{th.BannerErr.Render(truncateWidth("Failed to load progress: "+sanitizeSingleLineTerminalText(m.detailErr), innerW))}
 	}
 	if m.detailLoading && len(m.detailEvents) == 0 {
 		return []string{th.Muted.Render("Loading live progress timeline…")}
@@ -2195,11 +2535,12 @@ func formatElapsed(now, since time.Time) string {
 	return fmt.Sprintf("%02d:%02d", mins, secs)
 }
 
-// sanitizeProgressText strips noisy repeated `../` relative path traversal
+// sanitizeProgressText strips untrusted terminal escape sequences / Bidi /
+// zero-width spoof chars and noisy repeated `../` relative path traversal
 // prefixes so raw paths like `../../../../../.gemini/.../loop_pull_diff.json`
 // render cleanly even for legacy events that bypassed server-side sanitization.
 func sanitizeProgressText(s string) string {
-	trimmed := strings.TrimSpace(s)
+	trimmed := strings.TrimSpace(sanitizeTerminalText(s))
 	if trimmed == "" {
 		return ""
 	}
