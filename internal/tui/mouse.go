@@ -111,6 +111,9 @@ type inlineButtonSpec struct {
 // handleMouse routes wheel scroll, right-click open/back, left-button drag
 // selection with auto-copy, and single/double-click Hit-Map interaction.
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.denyModalOpen {
+		return m, nil
+	}
 	// Wheel events work immediately on press regardless of drag state.
 	if msg.Action == tea.MouseActionPress {
 		switch msg.Button {
@@ -186,13 +189,20 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleWheel(delta int) {
+	if m.denyModalOpen {
+		return
+	}
 	switch {
 	case m.showHelp || m.viewMode == ViewHelp:
 		m.scrollHelp(delta)
 	case m.viewMode == ViewDetail:
 		m.scrollDetail(delta)
 	default:
-		m.moveRowCursor(delta)
+		if m.maxBoardScroll() > 0 {
+			m.scrollBoard(delta)
+		} else {
+			m.moveRowCursor(delta)
+		}
 	}
 }
 
@@ -215,7 +225,7 @@ func (m Model) handleRightClick(x, y int) (tea.Model, tea.Cmd) {
 		rows := m.visibleRows()
 		if z.rowIdx >= 0 && z.rowIdx < len(rows) {
 			m.focus = FocusBoard
-			m.rowCursor = z.rowIdx
+			m.setRowCursor(z.rowIdx, false)
 			if m.selectedDispatchID() != "" {
 				return m.openSelectedDetail()
 			}
@@ -289,7 +299,7 @@ func (m Model) handleLeftClick(x, y int) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.focus = FocusBoard
-		m.rowCursor = z.rowIdx
+		m.setRowCursor(z.rowIdx, false)
 		m.resetClickTracking()
 		return m.dispatchKeyAction(z.action)
 
@@ -300,7 +310,7 @@ func (m Model) handleLeftClick(x, y int) (tea.Model, tea.Cmd) {
 		m.resetClickTracking()
 		if z.action == ActionTogglePlanned {
 			m.plannedExpanded = !m.plannedExpanded
-			m.clampRowCursor()
+			m.syncRowSelection()
 		}
 		return m, nil
 
@@ -313,11 +323,11 @@ func (m Model) handleLeftClick(x, y int) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.focus = FocusBoard
-		m.rowCursor = z.rowIdx
+		m.setRowCursor(z.rowIdx, false)
 		if rows[z.rowIdx].Kind == RowPlannedHeader {
 			m.resetClickTracking()
 			m.plannedExpanded = !m.plannedExpanded
-			m.clampRowCursor()
+			m.syncRowSelection()
 			return m, nil
 		}
 

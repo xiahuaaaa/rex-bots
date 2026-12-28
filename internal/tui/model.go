@@ -147,12 +147,28 @@ type Model struct {
 	spaceCursor     int // 0 = "* all", 1..N = spaces[i-1]
 	selectedSpace   string
 	rowCursor       int
+	selectedRowKey  string
+	boardScrollTop  int
 	plannedExpanded bool
 	showHelp        bool
 	helpScroll      int
 	statusBanner    string
 	bannerIsErr     bool
 	quitting        bool
+
+	// Auditable [A] Allow similar confirmation state
+	confirmSimilarKey    string
+	confirmSimilarReason string
+
+	// On-demand single-line [D] Deny with Note modal (zero height when inactive)
+	denyModalOpen        bool
+	denyModalRowKey      string
+	denyModalItemID      string
+	denyModalItemTitle   string
+	denyModalPermID      string
+	denyModalOptionsJSON string
+	denyModalVersion     int64
+	denyModalInput       string
 
 	// In-board read-only dispatch progress detail view (Scheme A)
 	detailDispatchID string
@@ -256,6 +272,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.viewMode == ViewDetail && m.detailFollow {
 			m.detailScroll = m.maxDetailScroll()
 		}
+		m.clampBoardScroll()
 		return m, nil
 
 	case connectedMsg:
@@ -411,6 +428,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.denyModalOpen {
+		return m.handleDenyModalKey(msg)
+	}
+
 	key := msg.String()
 	action, hasAction := lookupKeyAction(key)
 
@@ -448,6 +469,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	if m.viewMode == ViewDetail {
 		return m.handleDetailKey(key, action, hasAction)
+	}
+
+	if key == "esc" && m.confirmSimilarKey != "" {
+		m.clearConfirmSimilar()
+		m.statusBanner = "Allow similar cancelled"
+		m.bannerIsErr = false
+		return m, nil
 	}
 
 	// Delegate keys to mounted L3 ChatPane when focused (except Tab/Esc to leave).
@@ -565,6 +593,9 @@ func (m *Model) scrollDetail(delta int) {
 }
 
 func (m Model) dispatchKeyAction(action KeyAction) (tea.Model, tea.Cmd) {
+	if action != ActionApproveSimilar {
+		m.clearConfirmSimilar()
+	}
 	switch action {
 	case ActionToggleHelp:
 		if m.showHelp || m.viewMode == ViewHelp {
@@ -603,7 +634,7 @@ func (m Model) dispatchKeyAction(action KeyAction) (tea.Model, tea.Cmd) {
 			m.spaceCursor = 0
 			m.syncSelectedSpace()
 		} else {
-			m.rowCursor = 0
+			m.setRowCursor(0, true)
 		}
 		return m, nil
 
@@ -614,9 +645,25 @@ func (m Model) dispatchKeyAction(action KeyAction) (tea.Model, tea.Cmd) {
 		} else {
 			rows := m.visibleRows()
 			if len(rows) > 0 {
-				m.rowCursor = len(rows) - 1
+				m.setRowCursor(len(rows)-1, true)
 			}
 		}
+		return m, nil
+
+	case ActionScrollDown:
+		step := m.boardViewportHeight() / 2
+		if step < 1 {
+			step = 1
+		}
+		m.scrollBoard(step)
+		return m, nil
+
+	case ActionScrollUp:
+		step := m.boardViewportHeight() / 2
+		if step < 1 {
+			step = 1
+		}
+		m.scrollBoard(-step)
 		return m, nil
 
 	case ActionPrevSpace:
@@ -635,14 +682,14 @@ func (m Model) dispatchKeyAction(action KeyAction) (tea.Model, tea.Cmd) {
 		}
 		if row, ok := m.selectedRow(); ok && row.Kind == RowPlannedHeader {
 			m.plannedExpanded = !m.plannedExpanded
-			m.clampRowCursor()
+			m.syncRowSelection()
 			return m, nil
 		}
 		return m.openSelectedDetail()
 
 	case ActionTogglePlanned:
 		m.plannedExpanded = !m.plannedExpanded
-		m.clampRowCursor()
+		m.syncRowSelection()
 		return m, nil
 
 	case ActionRefresh:
@@ -663,6 +710,9 @@ func (m Model) dispatchKeyAction(action KeyAction) (tea.Model, tea.Cmd) {
 
 	case ActionDeny:
 		return m.triggerDecide("deny", false)
+
+	case ActionDenyWithNote:
+		return m.openDenyModal()
 
 	case ActionOpenLeaf:
 		return m.triggerOpenLeaf()
@@ -784,42 +834,236 @@ func (m *Model) moveSpaceCursor(delta int) {
 }
 
 func (m *Model) syncSelectedSpace() {
+	prevSpace := m.selectedSpace
 	if m.spaceCursor <= 0 || m.spaceCursor > len(m.spaces) {
 		m.spaceCursor = 0
 		m.selectedSpace = ""
 	} else {
 		m.selectedSpace = m.spaces[m.spaceCursor-1].ID
 	}
-	m.clampRowCursor()
+	if m.selectedSpace != prevSpace {
+		m.boardScrollTop = 0
+		m.clearConfirmSimilar()
+	}
+	m.syncRowSelection()
+}
+
+// rowEntityKey returns a stable entity identifier for a board row so live IPC
+// reorders/insertions keep selection locked to the exact same card instead of
+// silently shifting onto a neighbor card.
+func rowEntityKey(r BoardRow) string {
+	if r.Permission != nil && r.Permission.ID != "" {
+		return "perm:" + r.Permission.ID
+	}
+	if r.Kind == RowWorker && r.Dispatch != nil && r.Dispatch.ID != "" {
+		return "disp:" + r.Dispatch.ID
+	}
+	if r.Kind == RowWatch && r.Watch != nil && r.Watch.ID != "" {
+		return "watch:" + r.Watch.ID
+	}
+	if r.Kind == RowPlannedHeader {
+		return "planned:header"
+	}
+	if r.Item != nil && r.Item.ID != "" {
+		return "item:" + r.Item.ID
+	}
+	if r.Dispatch != nil && r.Dispatch.ID != "" {
+		return "disp:" + r.Dispatch.ID
+	}
+	return ""
+}
+
+func (m *Model) clearConfirmSimilar() {
+	m.confirmSimilarKey = ""
+	m.confirmSimilarReason = ""
+}
+
+func (m *Model) setRowCursor(idx int, ensureVisible bool) {
+	rows := m.visibleRows()
+	if len(rows) == 0 {
+		m.rowCursor = 0
+		m.selectedRowKey = ""
+		m.clearConfirmSimilar()
+		return
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(rows) {
+		idx = len(rows) - 1
+	}
+	newKey := rowEntityKey(rows[idx])
+	if newKey != m.selectedRowKey {
+		m.clearConfirmSimilar()
+	}
+	m.rowCursor = idx
+	m.selectedRowKey = newKey
+	if ensureVisible {
+		m.ensureSelectedRowVisible()
+	}
 }
 
 func (m *Model) moveRowCursor(delta int) {
 	rows := m.visibleRows()
 	if len(rows) == 0 {
 		m.rowCursor = 0
+		m.selectedRowKey = ""
 		return
 	}
-	next := m.rowCursor + delta
-	if next < 0 {
-		next = 0
-	}
-	if next >= len(rows) {
-		next = len(rows) - 1
-	}
-	m.rowCursor = next
+	m.setRowCursor(m.rowCursor+delta, true)
 }
 
-func (m *Model) clampRowCursor() {
+// syncRowSelection resolves selectedRowKey against the current visible rows so
+// background IPC refreshes preserve exact card identity without altering manual
+// viewport scroll position.
+func (m *Model) syncRowSelection() {
 	rows := m.visibleRows()
 	if len(rows) == 0 {
 		m.rowCursor = 0
+		m.selectedRowKey = ""
+		m.clearConfirmSimilar()
+		m.boardScrollTop = 0
 		return
+	}
+	if m.selectedRowKey != "" {
+		for i, r := range rows {
+			if rowEntityKey(r) == m.selectedRowKey {
+				m.rowCursor = i
+				m.clampBoardScroll()
+				return
+			}
+		}
 	}
 	if m.rowCursor >= len(rows) {
 		m.rowCursor = len(rows) - 1
 	}
 	if m.rowCursor < 0 {
 		m.rowCursor = 0
+	}
+	newKey := rowEntityKey(rows[m.rowCursor])
+	if newKey != m.selectedRowKey {
+		m.clearConfirmSimilar()
+	}
+	m.selectedRowKey = newKey
+	m.clampBoardScroll()
+}
+
+func (m *Model) clampRowCursor() {
+	m.syncRowSelection()
+}
+
+func (m Model) boardViewportDimensions() (boardW, maxLines int) {
+	w := m.width
+	if w <= 0 {
+		w = 100
+	}
+	h := m.height
+	if h <= 0 {
+		h = 28
+	}
+	bannerH := 0
+	if m.hasBanner() {
+		bannerH = 1
+	}
+	modalH := 0
+	if m.denyModalOpen {
+		modalH = 1
+	}
+	// Header (1) + Footer (1) + optional banner + optional deny modal.
+	bodyHeight := h - 2 - bannerH - modalH
+	if bodyHeight < 6 {
+		bodyHeight = 6
+	}
+	innerH := bodyHeight - 2
+	if innerH < 4 {
+		innerH = 4
+	}
+	if m.isNarrow() {
+		innerW := max(10, w-4)
+		return max(20, innerW), max(3, innerH-2)
+	}
+	sideW := m.sidebarWidth()
+	chatW := 0
+	if m.chatPane != nil && w >= 120 {
+		chatW = w / 3
+		if chatW < 34 {
+			chatW = 34
+		}
+	}
+	mainW := w - sideW - chatW
+	if mainW < 36 {
+		mainW = 36
+	}
+	return max(20, mainW-4), innerH
+}
+
+func (m Model) boardViewportHeight() int {
+	_, maxLines := m.boardViewportDimensions()
+	return maxLines
+}
+
+func (m Model) maxBoardScroll() int {
+	boardW, maxLines := m.boardViewportDimensions()
+	layout := m.buildMainBoardLayout(boardW, 0, 0)
+	return calcBoardMaxScroll(len(layout.lines), maxLines)
+}
+
+func (m *Model) clampBoardScroll() {
+	maxOff := m.maxBoardScroll()
+	if m.boardScrollTop < 0 {
+		m.boardScrollTop = 0
+	}
+	if m.boardScrollTop > maxOff {
+		m.boardScrollTop = maxOff
+	}
+}
+
+func (m *Model) scrollBoard(delta int) {
+	maxOff := m.maxBoardScroll()
+	next := m.boardScrollTop + delta
+	if next < 0 {
+		next = 0
+	}
+	if next > maxOff {
+		next = maxOff
+	}
+	m.boardScrollTop = next
+}
+
+func (m *Model) ensureSelectedRowVisible() {
+	boardW, maxLines := m.boardViewportDimensions()
+	layout := m.buildMainBoardLayout(boardW, 0, 0)
+	totalLines := len(layout.lines)
+	if totalLines <= maxLines || m.rowCursor < 0 || m.rowCursor >= len(layout.rowSpans) {
+		m.boardScrollTop = 0
+		return
+	}
+	span := layout.rowSpans[m.rowCursor]
+	vp := computeBoardViewport(totalLines, maxLines, m.boardScrollTop)
+	if span.startLine < vp.visStart {
+		m.boardScrollTop = span.startLine
+		m.clampBoardScroll()
+		return
+	}
+	if span.endLine > vp.visEnd {
+		// Advance scrollTop so the entire card (or at least its top if taller than viewport) fits.
+		target := span.endLine - vp.contentH + 1
+		if target < 0 {
+			target = 0
+		}
+		// Account for top indicator appearing when scrolling down from 0.
+		for iter := 0; iter < 3; iter++ {
+			nextVP := computeBoardViewport(totalLines, maxLines, target)
+			if span.endLine <= nextVP.visEnd {
+				break
+			}
+			target += span.endLine - nextVP.visEnd
+		}
+		if target > span.startLine {
+			target = span.startLine
+		}
+		m.boardScrollTop = target
+		m.clampBoardScroll()
 	}
 }
 
@@ -850,11 +1094,38 @@ func (m Model) triggerDecide(action string, rememberSimilar bool) (tea.Model, te
 			m.bannerIsErr = true
 			return m, nil
 		}
-		if !canRememberPermissionRule(row.Permission, row.Dispatch) {
+		sig, ok := permissionRuleSignature(row.Permission, row.Dispatch)
+		if !ok {
 			m.statusBanner = "High-risk action cannot be remembered as a space rule (use [a] Allow once)"
 			m.bannerIsErr = true
 			return m, nil
 		}
+
+		// Auditable Permission Guard: verify against actual rendered visible lines that
+		// the Scope: preview is visible and not truncated, and that the rule is not
+		// overly broad before permitting one-key [A] execution.
+		scopeVisible, scopeTruncated := m.isSelectedScopeVisible()
+		broad := isBroadPermissionRule(sig)
+		if !scopeVisible || scopeTruncated || broad {
+			rowKey := rowEntityKey(row)
+			if m.confirmSimilarKey != rowKey || !scopeVisible {
+				reason := "broad rule scope"
+				if !scopeVisible {
+					reason = "scope line clipped off-screen"
+				} else if scopeTruncated {
+					reason = "scope line truncated"
+				}
+				m.confirmSimilarKey = rowKey
+				m.confirmSimilarReason = reason
+				m.statusBanner = fmt.Sprintf("Confirm [A] again to allow & remember (%s): %s · Esc to cancel", reason, sanitizeSingleLineTerminalText(sig.Label))
+				m.bannerIsErr = false
+				if !scopeVisible {
+					m.ensureSelectedRowVisible()
+				}
+				return m, nil
+			}
+		}
+		m.clearConfirmSimilar()
 	}
 
 	params := ipc.ItemDecideParams{
@@ -872,14 +1143,14 @@ func (m Model) triggerDecide(action string, rememberSimilar bool) (tea.Model, te
 	}
 
 	if rememberSimilar {
-		m.statusBanner = fmt.Sprintf("Allowing & remembering space rule for %s…", row.Item.Title)
+		m.statusBanner = fmt.Sprintf("Allowing & remembering space rule for %s…", sanitizeSingleLineTerminalText(row.Item.Title))
 	} else {
-		m.statusBanner = fmt.Sprintf("Submitting %s for %s…", action, row.Item.Title)
+		m.statusBanner = fmt.Sprintf("Submitting %s for %s…", action, sanitizeSingleLineTerminalText(row.Item.Title))
 	}
 	m.bannerIsErr = false
 	client := m.client
 	timeout := m.cfg.RPCTimeout
-	label := row.Item.Title
+	label := sanitizeSingleLineTerminalText(row.Item.Title)
 	return m, func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -894,6 +1165,129 @@ func (m Model) triggerDecide(action string, rememberSimilar bool) (tea.Model, te
 			return actionResultMsg{summary: fmt.Sprintf("Allowed & remembered for space: %s", label)}
 		}
 		return actionResultMsg{summary: fmt.Sprintf("Decided [%s]: %s", action, label)}
+	}
+}
+
+const maxDenyNoteRunes = 240
+
+func (m Model) openDenyModal() (tea.Model, tea.Cmd) {
+	if m.client == nil {
+		m.statusBanner = "Not connected to daemon"
+		m.bannerIsErr = true
+		return m, nil
+	}
+	row, ok := m.selectedRow()
+	if !ok || (row.Kind != RowNeedsYou && !(row.Kind == RowReady && row.Item != nil && row.Item.Status == store.ItemStatusNeedsYou)) || row.Item == nil {
+		m.statusBanner = "Select a NEEDS YOU item to deny with note"
+		m.bannerIsErr = true
+		return m, nil
+	}
+	m.clearConfirmSimilar()
+	m.denyModalOpen = true
+	m.denyModalRowKey = rowEntityKey(row)
+	m.denyModalItemID = row.Item.ID
+	m.denyModalItemTitle = sanitizeSingleLineTerminalText(row.Item.Title)
+	m.denyModalVersion = row.Item.Version
+	m.denyModalPermID = ""
+	m.denyModalOptionsJSON = ""
+	if row.Permission != nil {
+		m.denyModalPermID = row.Permission.ID
+		m.denyModalOptionsJSON = row.Permission.OptionsJSON
+	}
+	m.denyModalInput = ""
+	m.clampBoardScroll()
+	return m, nil
+}
+
+func (m *Model) closeDenyModal() {
+	m.denyModalOpen = false
+	m.denyModalRowKey = ""
+	m.denyModalItemID = ""
+	m.denyModalItemTitle = ""
+	m.denyModalPermID = ""
+	m.denyModalOptionsJSON = ""
+	m.denyModalVersion = 0
+	m.denyModalInput = ""
+	m.clampBoardScroll()
+}
+
+func (m Model) handleDenyModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		m.quitting = true
+		m.cleanup()
+		return m, tea.Quit
+	case "esc":
+		m.closeDenyModal()
+		m.statusBanner = "Deny cancelled"
+		m.bannerIsErr = false
+		return m, nil
+	case "enter":
+		return m.submitDenyWithNote()
+	case "backspace", "ctrl+h":
+		runes := []rune(m.denyModalInput)
+		if len(runes) > 0 {
+			m.denyModalInput = string(runes[:len(runes)-1])
+		}
+		return m, nil
+	case "ctrl+u":
+		m.denyModalInput = ""
+		return m, nil
+	}
+
+	if msg.Type == tea.KeySpace {
+		if len([]rune(m.denyModalInput)) < maxDenyNoteRunes {
+			m.denyModalInput += " "
+		}
+		return m, nil
+	}
+	if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		clean := sanitizeInlineInputChunk(string(msg.Runes))
+		if clean != "" {
+			cur := []rune(m.denyModalInput)
+			add := []rune(clean)
+			if len(cur)+len(add) > maxDenyNoteRunes {
+				add = add[:max(0, maxDenyNoteRunes-len(cur))]
+			}
+			m.denyModalInput = string(append(cur, add...))
+		}
+	}
+	return m, nil
+}
+
+func (m Model) submitDenyWithNote() (tea.Model, tea.Cmd) {
+	if m.client == nil {
+		m.closeDenyModal()
+		m.statusBanner = "Not connected to daemon"
+		m.bannerIsErr = true
+		return m, nil
+	}
+	params := ipc.ItemDecideParams{
+		ItemID:          m.denyModalItemID,
+		Action:          "deny",
+		ReplyText:       strings.TrimSpace(sanitizeSingleLineTerminalText(m.denyModalInput)),
+		ExpectedVersion: m.denyModalVersion,
+	}
+	if m.denyModalPermID != "" {
+		params.PermissionID = m.denyModalPermID
+		params.OptionID = pickPermissionOptionID(m.denyModalOptionsJSON, "deny")
+	}
+	label := m.denyModalItemTitle
+	m.closeDenyModal()
+	m.statusBanner = fmt.Sprintf("Submitting deny for %s…", label)
+	m.bannerIsErr = false
+	client := m.client
+	timeout := m.cfg.RPCTimeout
+	return m, func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		if _, err := client.ItemDecide(ctx, params); err != nil {
+			return actionResultMsg{err: fmt.Errorf("deny failed: %w", err)}
+		}
+		if params.ReplyText != "" {
+			return actionResultMsg{summary: fmt.Sprintf("Denied with note: %s", label)}
+		}
+		return actionResultMsg{summary: fmt.Sprintf("Decided [deny]: %s", label)}
 	}
 }
 
@@ -1810,24 +2204,23 @@ func isRecentCompletedItem(it store.Item) bool {
 		it.Status == store.ItemStatusDone
 }
 
-// canRememberPermissionRule reports whether `[A] Allow similar (space)` is
-// permitted for p. High-risk operations are blocked both by backend AutoReview
-// flags and by guard.IsHardBlockedFromRule / BuildPermissionRuleSignature.
-func canRememberPermissionRule(p *store.PendingPermission, disp *store.Dispatch) bool {
+// permissionRuleSignature derives the exact guard.RuleSignature that
+// `[A] Allow similar (space)` will persist, or ok=false when blocked/unsafe.
+func permissionRuleSignature(p *store.PendingPermission, disp *store.Dispatch) (guard.RuleSignature, bool) {
 	if p == nil {
-		return false
+		return guard.RuleSignature{}, false
 	}
 	if raw := strings.TrimSpace(p.AutoReviewJSON); raw != "" && raw != "{}" {
 		var ar map[string]any
 		if err := json.Unmarshal([]byte(raw), &ar); err == nil {
 			if hb, ok := ar["hard_blocked"].(bool); ok && hb {
-				return false
+				return guard.RuleSignature{}, false
 			}
 			if as, ok := ar["allow_similar"].(bool); ok && !as {
-				return false
+				return guard.RuleSignature{}, false
 			}
 			if cr, ok := ar["can_remember_rule"].(bool); ok && !cr {
-				return false
+				return guard.RuleSignature{}, false
 			}
 		}
 	}
@@ -1841,9 +2234,33 @@ func canRememberPermissionRule(p *store.PendingPermission, disp *store.Dispatch)
 		in.ConversationID = disp.ConversationID
 	}
 	if blocked, _ := guard.IsHardBlockedFromRule(in); blocked {
-		return false
+		return guard.RuleSignature{}, false
 	}
-	_, ok, _ := guard.BuildPermissionRuleSignature(in)
+	sig, ok, _ := guard.BuildPermissionRuleSignature(in)
+	return sig, ok
+}
+
+// isBroadPermissionRule reports whether a rememberable rule signature spans a
+// broad scope (directory prefix, wildcard, or multi-segment command) that
+// warrants explicit two-step `[A]` confirmation before persisting.
+func isBroadPermissionRule(sig guard.RuleSignature) bool {
+	if sig.MatchKind == guard.MatchKindPathPrefix {
+		return true
+	}
+	if sig.MatchKind == guard.MatchKindCmdSegment && strings.Contains(sig.Pattern, ",") {
+		return true
+	}
+	if strings.Contains(sig.Pattern, "*") || strings.Contains(sig.Label, "*") || strings.HasSuffix(sig.Label, "/") {
+		return true
+	}
+	return false
+}
+
+// canRememberPermissionRule reports whether `[A] Allow similar (space)` is
+// permitted for p. High-risk operations are blocked both by backend AutoReview
+// flags and by guard.IsHardBlockedFromRule / BuildPermissionRuleSignature.
+func canRememberPermissionRule(p *store.PendingPermission, disp *store.Dispatch) bool {
+	_, ok := permissionRuleSignature(p, disp)
 	return ok
 }
 
