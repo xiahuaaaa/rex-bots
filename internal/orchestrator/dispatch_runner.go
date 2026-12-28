@@ -120,6 +120,7 @@ func (o *Orchestrator) DispatchStart(ctx context.Context, p ipc.DispatchStartPar
 		VerbatimRequest: p.VerbatimRequest,
 		Goal:            p.Goal,
 		DoneWhen:        p.DoneWhen,
+		DoneChecks:      p.DoneChecks,
 	})
 	if err != nil {
 		return nil, err
@@ -273,7 +274,7 @@ func (o *Orchestrator) DispatchRework(ctx context.Context, p ipc.DispatchReworkP
 	if err != nil {
 		return nil, err
 	}
-	if disp.State == store.DispatchStateRunning || disp.State == store.DispatchStateBlockedPerm || disp.State == store.DispatchStateHandedToHuman {
+	if disp.State == store.DispatchStateRunning || disp.State == store.DispatchStateBlockedPerm || disp.State == store.DispatchStateHandedToHuman || disp.State == store.DispatchStateStopped {
 		return nil, fmt.Errorf("%w: dispatch %s is currently %q and cannot be reworked", store.ErrInvalidTransition, disp.ID, disp.State)
 	}
 
@@ -940,8 +941,8 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 		}
 	}
 
-	// If human took over via Step-in while prompt was running, do not overwrite handed_to_human!
-	if o.wasHandedToHuman(disp.ID) {
+	// If human took over via Step-in or manually cancelled/stopped the dispatch, do not overwrite!
+	if o.wasHandedToHuman(disp.ID) || o.wasStopped(disp.ID) {
 		return
 	}
 
@@ -951,7 +952,7 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 	closeCancel()
 
 	if promptErr != nil {
-		if o.wasHandedToHuman(disp.ID) {
+		if o.wasHandedToHuman(disp.ID) || o.wasStopped(disp.ID) {
 			return
 		}
 		o.handleWorkerFailure(disp, promptErr)
@@ -975,8 +976,8 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 	workDir := effectiveWorkspaceRoot(disp)
 	if disp.Role == store.DispatchRoleWorker && workDir != "" {
 		diffStat, changedFiles = measureWorktreeDiff(context.Background(), workDir, disp.BaseRef)
-		if changedFiles > 0 {
-			mcRep := runMachineCheck(context.Background(), workDir, disp.BaseRef)
+		if changedFiles > 0 || len(disp.DoneChecks) > 0 {
+			mcRep := runMachineCheckWithDoneChecks(context.Background(), workDir, disp.BaseRef, disp.DoneChecks)
 			machineCheckJSON = mustJSON(mcRep)
 			mcStatus := "completed"
 			if !mcRep.Passed {
@@ -984,6 +985,10 @@ func (o *Orchestrator) runDispatch(disp *store.Dispatch, reworkFeedback string) 
 			}
 			o.progress.RecordState(disp.ID, "machine_check", mcStatus, mcRep.Summary)
 		}
+	}
+
+	if o.wasStopped(disp.ID) {
+		return
 	}
 
 	completed, err := o.store.CompleteDispatch(context.Background(), store.CompleteDispatchParams{
@@ -1012,9 +1017,17 @@ func (o *Orchestrator) handlePostCompletion(completed *store.Dispatch, sp *store
 
 	// Case A: Automated Reviewer dispatch finished -> evaluate explicit verdict automatically.
 	if completed.Role == store.DispatchRoleReviewer {
+		if completed.State == store.DispatchStateStopped || o.wasStopped(completed.ID) {
+			return
+		}
 		verdict, ok := parseVerdictFromSummary(completed.FinalSummary)
 		if !ok {
-			// Ambiguous reviewer report -> notify Chief; keep review_locked=1 (fail-closed!).
+			// Auto-reviewer emitted no valid verdict -> bounded retry + explicit give_up escape hatch.
+			if !completed.AutoReview && completed.ReviewOfID != "" {
+				o.handleAutoReviewerFailure(ctx, completed, "reviewer finished without explicit valid VERDICT line")
+				return
+			}
+			// Manual reviewer report -> notify Chief; keep review_locked=1 (fail-closed!).
 			o.enqueueChiefInbox(ctx, store.EnqueueChiefInboxParams{
 				DedupeKey:  "review_ambiguous:" + completed.ID,
 				Kind:       "review_needs_claim",
@@ -1617,6 +1630,53 @@ func (o *Orchestrator) wasHandedToHuman(dispatchID string) bool {
 	return err == nil && d.State == store.DispatchStateHandedToHuman
 }
 
+func (o *Orchestrator) wasStopped(dispatchID string) bool {
+	d, err := o.store.GetDispatch(context.Background(), dispatchID)
+	return err == nil && d.State == store.DispatchStateStopped
+}
+
+// CancelDispatch marks a dispatch as `stopped` (user-cancelled), closes any
+// active session handle, and prevents Chief/orchestrator from silently
+// re-running or bypassing closure.
+func (o *Orchestrator) CancelDispatch(ctx context.Context, dispatchID, reason string) (*store.Dispatch, error) {
+	dispatchID = strings.TrimSpace(dispatchID)
+	if dispatchID == "" {
+		return nil, fmt.Errorf("%w: dispatch_id is required", store.ErrInvalidInput)
+	}
+	summary := "Manually cancelled by user"
+	if strings.TrimSpace(reason) != "" {
+		summary += ": " + strings.TrimSpace(reason)
+	}
+	stopped, err := o.store.CompleteDispatch(ctx, store.CompleteDispatchParams{
+		DispatchID:   dispatchID,
+		State:        store.DispatchStateStopped,
+		FinalSummary: summary,
+	})
+	if err != nil {
+		return nil, err
+	}
+	o.closeActiveDispatch(ctx, dispatchID)
+	o.progress.RecordState(dispatchID, "stopped", "failed", summary)
+	o.publishEvent(ipc.EventDispatchUpdated, stopped)
+	o.notifyDispatchWaiters()
+	return stopped, nil
+}
+
+// stopItemDispatches marks all non-terminal dispatches for an item as `stopped`
+// when the user manually cancels/dismisses the item.
+func (o *Orchestrator) stopItemDispatches(ctx context.Context, itemID, reason string) {
+	disps, err := o.store.ListDispatches(ctx, store.ListDispatchesFilter{ItemID: itemID})
+	if err != nil {
+		return
+	}
+	for _, d := range disps {
+		switch d.State {
+		case store.DispatchStateQueued, store.DispatchStateRunning, store.DispatchStateBlockedPerm, store.DispatchStateHandedToHuman:
+			_, _ = o.CancelDispatch(ctx, d.ID, reason)
+		}
+	}
+}
+
 func (o *Orchestrator) takeReworkFeedback(dispatchID string) string {
 	o.mu.Lock()
 	fb := o.reworkPrompt[dispatchID]
@@ -1700,8 +1760,12 @@ func (o *Orchestrator) CleanupItemWorktrees(ctx context.Context, itemID string, 
 	return cleaned
 }
 
-// handleWorkerFailure implements L1 Triage -> L2 triage_timeout escalation.
+// handleWorkerFailure implements L1 Triage -> L2 triage_timeout escalation,
+// and routes auto-reviewer failures through bounded retries + explicit give_up.
 func (o *Orchestrator) handleWorkerFailure(disp *store.Dispatch, cause error) {
+	if o.wasStopped(disp.ID) {
+		return
+	}
 	if isCanceledErr(cause) && o.wasHandedToHuman(disp.ID) {
 		return
 	}
@@ -1718,6 +1782,12 @@ func (o *Orchestrator) handleWorkerFailure(disp *store.Dispatch, cause error) {
 	o.progress.RecordState(disp.ID, "failed", "failed", errMsg)
 	if completed != nil {
 		o.publishEvent(ipc.EventDispatchUpdated, completed)
+	}
+
+	// Auto-reviewer crash/timeout -> bounded retries + explicit give_up escape hatch.
+	if disp.Role == store.DispatchRoleReviewer && !disp.AutoReview && disp.ReviewOfID != "" {
+		o.handleAutoReviewerFailure(context.Background(), disp, "reviewer error: "+errMsg)
+		return
 	}
 
 	attempts, _ := o.store.IncrementDispatchTriageAttempts(context.Background(), disp.ID)
@@ -1779,10 +1849,82 @@ func (o *Orchestrator) handleWorkerFailure(disp *store.Dispatch, cause error) {
 	}
 }
 
+// handleAutoReviewerFailure increments persisted review_retry_count on the
+// target worker dispatch. While retries < maxReviewRetries, it spawns a clean
+// retry auto-reviewer. Once exhausted, it releases review_locked, emits an
+// explicit `give_up` item event recording the failure reason and who can close
+// the item, and transitions out of deadlock into needs_you so the human can act.
+func (o *Orchestrator) handleAutoReviewerFailure(ctx context.Context, revDisp *store.Dispatch, reason string) {
+	if revDisp == nil || revDisp.ReviewOfID == "" {
+		return
+	}
+	if o.wasStopped(revDisp.ID) || o.wasStopped(revDisp.ReviewOfID) {
+		return
+	}
+	orig, err := o.store.GetDispatch(ctx, revDisp.ReviewOfID)
+	if err != nil || orig.State == store.DispatchStateStopped {
+		return
+	}
+	curItem, err := o.store.GetItem(ctx, revDisp.ItemID)
+	if err != nil || curItem.Status.IsTerminal() {
+		return
+	}
+
+	retries, rErr := o.store.IncrementDispatchReviewRetryCount(ctx, orig.ID)
+	if rErr != nil {
+		return
+	}
+	maxRetries := o.maxReviewRetries
+	if maxRetries <= 0 {
+		maxRetries = MaxReviewRetries
+	}
+
+	if retries < maxRetries {
+		o.progress.RecordState(orig.ID, "review_retry", "in_progress",
+			fmt.Sprintf("auto-review attempt %d/%d failed (%s); retrying", retries, maxRetries, reason))
+		o.enqueueChiefInbox(ctx, store.EnqueueChiefInboxParams{
+			DedupeKey:  fmt.Sprintf("review_retry:%s:%d", orig.ID, retries),
+			Kind:       "review_retry",
+			SpaceID:    revDisp.SpaceID,
+			ItemID:     revDisp.ItemID,
+			DispatchID: revDisp.ID,
+			Summary:    fmt.Sprintf("Auto-review retry %d/%d for %s after: %s", retries, maxRetries, orig.ID, firstLineSummary(reason, 120)),
+		})
+		o.spawnAutoReviewer(ctx, orig)
+		return
+	}
+
+	// Retry budget exhausted -> release review_locked, emit give_up event, move to needs_you.
+	unlockedItem, gErr := o.store.ReleaseItemReviewLockOnGiveUp(ctx, revDisp.ItemID, revDisp.ID, orig.ID, reason, retries, store.ActorSystem)
+	if gErr != nil {
+		return
+	}
+	o.progress.RecordState(orig.ID, "review_give_up", "failed",
+		fmt.Sprintf("auto-review gave up after %d/%d attempts: %s", retries, maxRetries, reason))
+	o.publishEvent(ipc.EventItemUpdated, unlockedItem)
+	o.enqueueChiefInbox(ctx, store.EnqueueChiefInboxParams{
+		DedupeKey:  "review_give_up:" + orig.ID,
+		Kind:       "review_give_up",
+		SpaceID:    revDisp.SpaceID,
+		ItemID:     revDisp.ItemID,
+		DispatchID: revDisp.ID,
+		Summary:    fmt.Sprintf("Auto-review gave up on %s after %d attempts (%s); review_locked released for human/Chief action", orig.ID, retries, firstLineSummary(reason, 120)),
+	})
+	o.attention.Route(ctx, AttentionEvent{
+		ItemID:        unlockedItem.ID,
+		DispatchID:    revDisp.ID,
+		Kind:          unlockedItem.NeedsYouKind,
+		Summary:       unlockedItem.Summary,
+		BoundaryChars: utf8.RuneCountInString(unlockedItem.Summary),
+		Immediate:     false,
+	}, o.computeStatusSnapshot(ctx))
+	o.refreshRexStatus(ctx)
+}
+
 // spawnAutoReviewer creates and schedules an independent auto-reviewer for
-// completed unless an active or newer completed reviewer already exists.
+// completed unless an active or newer completed reviewer with a verdict already exists.
 func (o *Orchestrator) spawnAutoReviewer(ctx context.Context, completed *store.Dispatch) bool {
-	if completed == nil {
+	if completed == nil || completed.State == store.DispatchStateStopped {
 		return false
 	}
 	if existingRevs, lErr := o.store.ListDispatches(ctx, store.ListDispatchesFilter{
@@ -1794,7 +1936,7 @@ func (o *Orchestrator) spawnAutoReviewer(ctx context.Context, completed *store.D
 			case store.DispatchStateQueued, store.DispatchStateRunning, store.DispatchStateBlockedPerm, store.DispatchStateHandedToHuman:
 				return false
 			case store.DispatchStateDone:
-				if !er.UpdatedAt.Before(completed.UpdatedAt) {
+				if er.Verdict != "" && !er.UpdatedAt.Before(completed.UpdatedAt) {
 					return false
 				}
 			}
@@ -1891,11 +2033,21 @@ func (o *Orchestrator) buildPrompt(ctx context.Context, disp *store.Dispatch, re
 		// transcript, preventing self-confirmation bias).
 		var diffText string
 		diffDir := effectiveWorkspaceRoot(disp)
+		changedFiles := disp.ChangedFiles
 		if diffDir != "" {
 			if d, err := worktree.Diff(ctx, diffDir, disp.BaseRef); err == nil {
 				diffText = d
 			}
+			if changedFiles == 0 {
+				_, changedFiles = measureWorktreeDiff(ctx, diffDir, disp.BaseRef)
+			}
 		}
+		if changedFiles == 0 && disp.ReviewOfID != "" {
+			if orig, oErr := o.store.GetDispatch(ctx, disp.ReviewOfID); oErr == nil && orig.ChangedFiles > 0 {
+				changedFiles = orig.ChangedFiles
+			}
+		}
+		rawDiffBytes := len(diffText)
 		if strings.TrimSpace(diffText) == "" {
 			diffText = "(no diff detected against base ref)"
 		}
@@ -1903,16 +2055,30 @@ func (o *Orchestrator) buildPrompt(ctx context.Context, disp *store.Dispatch, re
 		if len(diffText) > maxDiffBytes {
 			diffText = truncateUTF8Bytes(diffText, maxDiffBytes) + "\n... [diff truncated at 64KB; inspect workspace directly] ..."
 		}
+
+		var mcRep MachineCheckReport
+		hasMC := strings.TrimSpace(disp.MachineCheckJSON) != ""
+		if hasMC {
+			_ = json.Unmarshal([]byte(disp.MachineCheckJSON), &mcRep)
+		}
+		subjectiveChecks := CountSubjectiveChecks(disp.DoneWhen, mcRep.DoneCheckResults)
+		plan := ClassifyReviewPlan(changedFiles, rawDiffBytes, subjectiveChecks)
+
 		var b strings.Builder
 		b.WriteString("Perform an independent verification of the changes in this workspace.\n\n")
+		b.WriteString(fmt.Sprintf("Review Plan (Tier: %s):\n%s\n\n", plan.Tier, plan.Instructions))
 		appendVerbatim(&b)
 		b.WriteString("Goal:\n")
 		b.WriteString(guard.FenceQuotedText("goal", disp.Goal))
 		b.WriteString("\n\nDone-When Criteria:\n")
 		b.WriteString(guard.FenceQuotedText("done_when", disp.DoneWhen))
-		if mc := strings.TrimSpace(disp.MachineCheckJSON); mc != "" {
+		if len(mcRep.DoneCheckResults) > 0 {
+			b.WriteString("\n\nDeclarative DoneChecks (0-Token Machine Verification):\n")
+			b.WriteString(guard.FenceQuotedText("done_checks", FormatDoneChecksForReviewer(mcRep.DoneCheckResults)))
+		}
+		if hasMC {
 			b.WriteString("\n\nZero-Token Pre-Delivery Machine Check:\n")
-			b.WriteString(guard.FenceQuotedText("machine_check", mc))
+			b.WriteString(guard.FenceQuotedText("machine_check", strings.TrimSpace(disp.MachineCheckJSON)))
 		}
 		b.WriteString("\n\nWorkspace Git Diff:\n")
 		b.WriteString(guard.FenceQuotedText("git_diff", diffText))
@@ -1935,14 +2101,53 @@ func (o *Orchestrator) buildPrompt(ctx context.Context, disp *store.Dispatch, re
 	return b.String(), nil
 }
 
-// parseVerdictFromSummary extracts an explicit `VERDICT: pass|rework|blocked`
-// line from a reviewer's report. It fails closed (returns ok=false) if no
-// explicit verdict line is present, preventing ambiguous or empty outputs from
-// silently unlocking review_locked.
+// parseVerdictFromSummary extracts an explicit standalone `VERDICT: pass|rework|blocked`
+// line from a reviewer's report by scanning in REVERSE order for the LAST valid
+// standalone verdict line outside fenced code blocks and quoted/diff lines.
+// This prevents prompt/diff injection where quoted worker output or git diffs
+// contain an earlier `VERDICT: pass` line. It fails closed (returns ok=false)
+// if no explicit standalone verdict line is present.
 func parseVerdictFromSummary(summary string) (store.DispatchVerdict, bool) {
-	for _, line := range strings.Split(strings.ReplaceAll(summary, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		// Strip common markdown emphasis/backticks around the verdict line.
+	lines := strings.Split(strings.ReplaceAll(summary, "\r\n", "\n"), "\n")
+
+	// Mark lines inside balanced fenced code blocks so quoted code/diffs cannot inject verdicts.
+	fenced := make([]bool, len(lines))
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	for i, line := range lines {
+		if fc, fl, ok := parseFenceLine(line); ok {
+			fenced[i] = true
+			if !inFence {
+				inFence = true
+				fenceChar = fc
+				fenceLen = fl
+			} else if fc == fenceChar && fl >= fenceLen && strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), string(fc))) == "" {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
+			continue
+		}
+		if inFence {
+			fenced[i] = true
+		}
+	}
+
+	// Scan in reverse order for the last valid standalone VERDICT line.
+	for i := len(lines) - 1; i >= 0; i-- {
+		if fenced[i] {
+			continue
+		}
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		// Reject quoted markdown lines and unified diff added/removed lines.
+		if strings.HasPrefix(trimmed, ">") || strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "-") {
+			continue
+		}
+		// Strip common markdown emphasis/backticks around the standalone verdict line.
 		cleaned := strings.Trim(trimmed, "`*_ ")
 		lower := strings.ToLower(cleaned)
 		if strings.HasPrefix(lower, "verdict:") {

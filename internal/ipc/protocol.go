@@ -187,6 +187,15 @@ func MapError(err error) *RPCError {
 	if err == nil {
 		return nil
 	}
+	var cce *ContextConflictError
+	if errors.As(err, &cce) {
+		data, _ := json.Marshal(cce.Conflict)
+		return &RPCError{
+			Code:    CodeConflict,
+			Message: cce.Error(),
+			Data:    data,
+		}
+	}
 	var re *RPCError
 	if errors.As(err, &re) {
 		return re
@@ -394,14 +403,49 @@ type SpaceListResult struct {
 	Spaces []store.Space `json:"spaces"`
 }
 
+// SectionPatch represents a surgical Markdown section update for context.md.
+type SectionPatch struct {
+	Heading string `json:"heading"`
+	Content string `json:"content"`
+}
+
+// SpaceContextConflict is returned as structured conflict data (HTTP 409 /
+// JSON-RPC CodeConflict) when SpaceContextWrite encounters a revision mismatch,
+// enabling Chief to resolve in 1 turn without a second read.
+type SpaceContextConflict struct {
+	CurrentRevision int64          `json:"current_revision"`
+	CurrentSections []SectionPatch `json:"current_sections"`
+	NextStep        string         `json:"next_step"`
+}
+
+// ContextConflictError wraps store.ErrVersionConflict while carrying the rich
+// SpaceContextConflict payload for both Go callers and JSON-RPC error Data.
+type ContextConflictError struct {
+	SpaceID          string
+	ExpectedRevision int64
+	Conflict         SpaceContextConflict
+}
+
+func (e *ContextConflictError) Error() string {
+	return fmt.Sprintf("store: optimistic lock version conflict: space %s expected context_revision %d, actual %d",
+		e.SpaceID, e.ExpectedRevision, e.Conflict.CurrentRevision)
+}
+
+func (e *ContextConflictError) Unwrap() error {
+	return store.ErrVersionConflict
+}
+
 type SpaceContextWriteParams struct {
-	SpaceID          string `json:"space_id"`
-	ExpectedRevision int64  `json:"expected_revision"`
-	Content          string `json:"content"`
+	SpaceID          string         `json:"space_id"`
+	ExpectedRevision int64          `json:"expected_revision"`
+	Content          string         `json:"content,omitempty"`
+	Sections         []SectionPatch `json:"sections,omitempty"`
 }
 
 type SpaceContextWriteResult struct {
-	Space *store.Space `json:"space"`
+	Space       *store.Space `json:"space"`
+	Tidied      bool         `json:"tidied,omitempty"`
+	ArchivePath string       `json:"archive_path,omitempty"`
 }
 
 type StateAddParams struct {
@@ -480,6 +524,7 @@ type DispatchStartParams struct {
 	NoReview        bool               `json:"no_review,omitempty"`
 	Goal            string             `json:"goal"`
 	DoneWhen        string             `json:"done_when"`
+	DoneChecks      []store.DoneCheck  `json:"done_checks,omitempty"`
 }
 
 type DispatchReviewParams struct {
@@ -668,6 +713,8 @@ type CronAddParams struct {
 	ScheduleExpr     string `json:"schedule_expr"` // e.g. "@every 10m" or standard 5-field cron
 	PrecheckCmd      string `json:"precheck_cmd,omitempty"`
 	DispatchSpecJSON string `json:"dispatch_spec_json"`
+	ActiveHours      string `json:"active_hours,omitempty"` // e.g. "09:00-22:00" or "22:00-06:00"
+	Timezone         string `json:"timezone,omitempty"`     // IANA timezone, e.g. "America/Los_Angeles"
 	Enabled          *bool  `json:"enabled,omitempty"`
 }
 

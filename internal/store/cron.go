@@ -20,6 +20,8 @@ type CronJob struct {
 	ScheduleExpr     string
 	PrecheckCmd      string
 	DispatchSpecJSON string
+	ActiveHours      string
+	Timezone         string
 	Enabled          bool
 	LastRunAt        *time.Time
 	NextRunAt        time.Time
@@ -36,6 +38,8 @@ type CreateCronJobParams struct {
 	ScheduleExpr     string
 	PrecheckCmd      string
 	DispatchSpecJSON string
+	ActiveHours      string
+	Timezone         string
 	Enabled          *bool
 	NextRunAt        time.Time
 }
@@ -74,9 +78,10 @@ func (s *Store) CreateCronJob(ctx context.Context, p CreateCronJobParams) (*Cron
 		_, execErr := tx.ExecContext(ctx, `
 			INSERT INTO cron_jobs (
 				id, space_id, name, schedule_expr, precheck_cmd, dispatch_spec_json,
-				enabled, last_run_at, next_run_at, last_status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, '', ?, ?)`,
+				active_hours, timezone, enabled, last_run_at, next_run_at, last_status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, '', ?, ?)`,
 			id, spaceID, name, sched, strings.TrimSpace(p.PrecheckCmd), specJSON,
+			strings.TrimSpace(p.ActiveHours), strings.TrimSpace(p.Timezone),
 			boolToInt(enabled), formatTime(nextRun), nowStr, nowStr,
 		)
 		if execErr != nil {
@@ -100,6 +105,8 @@ func (s *Store) CreateCronJob(ctx context.Context, p CreateCronJobParams) (*Cron
 		ScheduleExpr:     sched,
 		PrecheckCmd:      strings.TrimSpace(p.PrecheckCmd),
 		DispatchSpecJSON: specJSON,
+		ActiveHours:      strings.TrimSpace(p.ActiveHours),
+		Timezone:         strings.TrimSpace(p.Timezone),
 		Enabled:          enabled,
 		NextRunAt:        nextRun.UTC(),
 		CreatedAt:        now,
@@ -111,7 +118,7 @@ func (s *Store) CreateCronJob(ctx context.Context, p CreateCronJobParams) (*Cron
 func (s *Store) GetCronJob(ctx context.Context, idOrName string) (*CronJob, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, space_id, name, schedule_expr, precheck_cmd, dispatch_spec_json,
-		       enabled, last_run_at, next_run_at, last_status, created_at, updated_at
+		       active_hours, timezone, enabled, last_run_at, next_run_at, last_status, created_at, updated_at
 		FROM cron_jobs WHERE id = ? OR name = ?`, idOrName, idOrName)
 	j, err := scanCronJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -124,7 +131,7 @@ func (s *Store) GetCronJob(ctx context.Context, idOrName string) (*CronJob, erro
 func (s *Store) ListCronJobs(ctx context.Context, spaceID string) ([]CronJob, error) {
 	query := `
 		SELECT id, space_id, name, schedule_expr, precheck_cmd, dispatch_spec_json,
-		       enabled, last_run_at, next_run_at, last_status, created_at, updated_at
+		       active_hours, timezone, enabled, last_run_at, next_run_at, last_status, created_at, updated_at
 		FROM cron_jobs`
 	var args []any
 	if strings.TrimSpace(spaceID) != "" {
@@ -157,7 +164,7 @@ func (s *Store) ListDueCronJobs(ctx context.Context, now time.Time) ([]CronJob, 
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, space_id, name, schedule_expr, precheck_cmd, dispatch_spec_json,
-		       enabled, last_run_at, next_run_at, last_status, created_at, updated_at
+		       active_hours, timezone, enabled, last_run_at, next_run_at, last_status, created_at, updated_at
 		FROM cron_jobs
 		WHERE enabled = 1 AND next_run_at <= ?
 		ORDER BY next_run_at ASC, id ASC`, formatTime(now))
@@ -242,7 +249,7 @@ func scanCronJob(r rowScanner) (*CronJob, error) {
 	)
 	if err := r.Scan(
 		&j.ID, &j.SpaceID, &j.Name, &j.ScheduleExpr, &j.PrecheckCmd, &j.DispatchSpecJSON,
-		&enabled, &lastRun, &nextRun, &j.LastStatus, &created, &updated,
+		&j.ActiveHours, &j.Timezone, &enabled, &lastRun, &nextRun, &j.LastStatus, &created, &updated,
 	); err != nil {
 		return nil, err
 	}

@@ -102,12 +102,13 @@ const (
 	ItemEventUserDecided     ItemEventType = "user_decided"
 	ItemEventVerdictRecorded ItemEventType = "verdict_recorded"
 	ItemEventNote            ItemEventType = "note"
+	ItemEventGiveUp          ItemEventType = "give_up"
 )
 
 func (et ItemEventType) Valid() bool {
 	switch et {
 	case ItemEventCreated, ItemEventStatusChanged, ItemEventPermissionAsked,
-		ItemEventUserDecided, ItemEventVerdictRecorded, ItemEventNote:
+		ItemEventUserDecided, ItemEventVerdictRecorded, ItemEventNote, ItemEventGiveUp:
 		return true
 	default:
 		return false
@@ -699,6 +700,85 @@ func (s *Store) SetItemReviewLock(ctx context.Context, itemID string, locked boo
 			return fmt.Errorf("%w: item %s concurrent modification", ErrVersionConflict, itemID)
 		}
 		updated, err = getItemTx(ctx, tx, itemID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// ReleaseItemReviewLockOnGiveUp atomically releases review_locked=0 after
+// bounded auto-review retries are exhausted, transitions the item out of
+// reviewing deadlock into needs_you(code_review) so the human can act, and
+// appends an explicit `give_up` audit event recording the failure reason and
+// who can close the item.
+func (s *Store) ReleaseItemReviewLockOnGiveUp(ctx context.Context, itemID, reviewDispatchID, reviewOfID, reason string, retries int, actor Actor) (*Item, error) {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return nil, fmt.Errorf("%w: item_id is required", ErrInvalidInput)
+	}
+	if actor == "" {
+		actor = ActorSystem
+	}
+	if !actor.Valid() {
+		return nil, fmt.Errorf("%w: invalid actor %q", ErrInvalidInput, actor)
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "auto-reviewer exhausted retry budget without valid verdict"
+	}
+
+	nowStr := formatTime(nowUTC())
+	var updated *Item
+
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		cur, err := getItemTx(ctx, tx, itemID)
+		if err != nil {
+			return err
+		}
+		if cur.Status.IsTerminal() {
+			updated = cur
+			return nil
+		}
+
+		summary := TruncateRunes(fmt.Sprintf("Auto-review gave up after %d attempt(s): %s", retries, reason), MaxItemSummaryRunes)
+		question := "Auto-review retries exhausted and review lock released. Review diff manually, retry, or close/cancel item?"
+		optsJSON, _ := json.Marshal([]ItemOption{
+			{ID: "approve", Label: "Approve & Close", Kind: "allow"},
+			{ID: "dismiss", Label: "Cancel", Kind: "reject"},
+		})
+
+		res, execErr := tx.ExecContext(ctx, `
+			UPDATE items
+			SET status = ?, needs_you_kind = ?, summary = ?, question = ?,
+			    options_json = ?, review_locked = 0, seen_acted = 0, snoozed_until = NULL,
+			    version = version + 1, updated_at = ?
+			WHERE id = ? AND version = ?`,
+			string(ItemStatusNeedsYou), string(NeedsYouCodeReview), summary, question,
+			string(optsJSON), nowStr, cur.ID, cur.Version,
+		)
+		if execErr != nil {
+			return fmt.Errorf("store: release review_locked on give_up: %w", execErr)
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return fmt.Errorf("%w: item %s concurrent modification", ErrVersionConflict, cur.ID)
+		}
+
+		payload, _ := json.Marshal(map[string]any{
+			"reason":             reason,
+			"review_dispatch_id": reviewDispatchID,
+			"review_of_id":       reviewOfID,
+			"retries":            retries,
+			"review_locked":      false,
+			"can_close_by":       []string{string(ActorUser), string(ActorChief)},
+		})
+		if err := insertItemEventTx(ctx, tx, cur.ID, ItemEventGiveUp, actor, string(payload), nowStr); err != nil {
+			return err
+		}
+
+		updated, err = getItemTx(ctx, tx, cur.ID)
 		return err
 	})
 	if err != nil {
